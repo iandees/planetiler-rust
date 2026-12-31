@@ -5,9 +5,10 @@
 //!   `__any__` to match any value),
 //! - `__any__: {...}` ors, `__all__: {...}` ands, and `__not__: {...}` negates its children,
 //! - `"${ script }"` evaluates a CEL boolean expression, and `"${ script }": [values]` matches the result of a
-//!   script against values.
+//!   script against values,
+//! - `__in_relation__: {...}` matches members of OSM relations that match its children (see [`InRelation`]).
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use planetiler_core::expression::expression::{
     Expression, and, match_any_typed, match_field, match_source, match_source_layer, not, or,
@@ -15,11 +16,12 @@ use planetiler_core::expression::expression::{
 use planetiler_core::value::Value;
 use regex::Regex;
 
-use crate::contexts::{FEATURE_SOURCE, FEATURE_SOURCE_LAYER};
+use crate::contexts::{ContextKind, FEATURE_SOURCE, FEATURE_SOURCE_LAYER};
 use crate::expression::config_expression::ConfigExpression;
 use crate::expression::config_expression_script::{self, ConfigExpressionScript};
 use crate::expression::script_environment::ScriptEnvironment;
 use crate::expression::{BooleanExpressionScript, ParseException};
+use crate::in_relation::InRelation;
 use crate::tag_value_producer::TagValueProducer;
 use crate::type_conversion::OutType;
 use planetiler_core::expression::simplifiable::Simplifiable;
@@ -28,6 +30,7 @@ static ESCAPED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^([\s\\]*)\\
 static IS_ANY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*__any__\s*$").unwrap());
 static IS_ALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*__all__\s*$").unwrap());
 static IS_NOT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*__not__\s*$").unwrap());
+static IS_IN_RELATION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*__in_relation__\s*$").unwrap());
 
 /// Returns a boolean expression that determines whether a source feature matches a criteria defined in yaml config.
 ///
@@ -38,7 +41,7 @@ pub fn parse(
     tag_value_producer: &TagValueProducer,
     context: &ScriptEnvironment,
 ) -> Result<Expression, ParseException> {
-    Parser { tag_value_producer, context }.parse(object, Collector::Or)
+    Parser { tag_value_producer, context, map_collector: Collector::Or }.parse_default(object)
 }
 
 #[derive(Clone, Copy)]
@@ -77,9 +80,36 @@ fn unescape(v: &Value) -> Value {
 struct Parser<'a> {
     tag_value_producer: &'a TagValueProducer,
     context: &'a ScriptEnvironment,
+    /// How the entries of a map combine: any of them matches, except inside `__in_relation__` where all must.
+    map_collector: Collector,
 }
 
 impl Parser<'_> {
+    fn parse_default(&self, object: Option<&Value>) -> Result<Expression, ParseException> {
+        let collector = if matches!(object, Some(Value::Map(_))) { self.map_collector } else { Collector::Or };
+        self.parse(object, collector)
+    }
+
+    fn in_relation(&self, value: Option<&Value>) -> Result<Expression, ParseException> {
+        let show = value.map_or_else(|| "null".to_string(), Value::to_string);
+        if self.context.kind() == ContextKind::ProcessRelation {
+            return Err(ParseException::new(format!(
+                "__in_relation__ cannot be nested inside another __in_relation__: {show}"
+            )));
+        }
+        let context = self.context.for_input(ContextKind::ProcessRelation);
+        let relation_parser =
+            Parser { tag_value_producer: TagValueProducer::empty(), context: &context, map_collector: Collector::And };
+        let filter = InRelation::of(relation_parser.parse_default(value)?);
+        // Pass 1 would keep every relation with all of its tags until pass 2, so make users ask for that explicitly.
+        if *filter.relation_test() == Expression::TRUE {
+            return Err(ParseException::new(format!(
+                "__in_relation__ must test relation tags or ID, use type: __any__ to match any relation: {show}"
+            )));
+        }
+        Ok(Expression::Custom(Arc::new(self.context.root().add_in_relation_filter(filter))))
+    }
+
     fn parse(&self, object: Option<&Value>, collector: Collector) -> Result<Expression, ParseException> {
         let Some(object) = object.filter(|o| !o.is_null()) else {
             return Ok(Expression::FALSE);
@@ -96,8 +126,10 @@ impl Parser<'_> {
             Value::Map(map) => Ok(collector.apply(
                 map.iter().map(|(k, v)| self.tag_criterion_to_expression(k, v)).collect::<Result<Vec<_>, _>>()?,
             )),
-            Value::List(list) => Ok(collector
-                .apply(list.iter().map(|item| self.parse(Some(item), Collector::Or)).collect::<Result<Vec<_>, _>>()?)),
+            Value::List(list) => {
+                Ok(collector
+                    .apply(list.iter().map(|item| self.parse_default(Some(item))).collect::<Result<Vec<_>, _>>()?))
+            }
             other => Err(ParseException::new(format!("Unsupported object for matcher input: {other}"))),
         }
     }
@@ -114,7 +146,10 @@ impl Parser<'_> {
         }
         if IS_NOT.is_match(key) {
             // __not__ negates its children
-            return Ok(not(self.parse(value_opt, Collector::Or)?));
+            return Ok(not(self.parse_default(value_opt)?));
+        }
+        if IS_IN_RELATION.is_match(key) {
+            return self.in_relation(value_opt);
         }
         // If only a key is provided, with no value, match any object tagged with that key.
         let is_any = match value {
@@ -169,8 +204,10 @@ impl Parser<'_> {
 mod tests {
     use super::*;
     use crate::contexts::Root;
+    use planetiler_core::config::arguments::Arguments;
     use planetiler_core::expression::expression::match_any;
     use planetiler_core::util::yaml;
+    use planetiler_core::value::Tags;
 
     fn assert_parse(yaml: &str, parsed: Expression) {
         let expression = yaml::load_value(yaml).unwrap();
@@ -291,5 +328,91 @@ mod tests {
                 or([match_any("g", ["h"]), match_any("j", ["i"])]),
             ]),
         );
+    }
+
+    fn load(yaml: &str) -> Value {
+        yaml::load_value(yaml).unwrap()
+    }
+
+    fn parse_in(yaml: &str, root: &Root) -> Result<Expression, ParseException> {
+        parse(Some(&load(yaml)), TagValueProducer::empty(), &root.process_feature_description())
+    }
+
+    fn fresh_root() -> Root {
+        crate::contexts::build_root_context(&Arguments::of(), &Tags::default()).unwrap()
+    }
+
+    #[test]
+    fn test_in_relation() {
+        assert_parse(
+            r#"
+__any__:
+  a: b
+  __in_relation__:
+    route: train
+    role: [stop, ""]
+    __not__:
+      disused: yes
+      abandoned: yes
+    __any__:
+      - network: x
+      - { operator: y, ref: z }
+"#,
+            or([
+                match_any("a", ["b"]),
+                Expression::Custom(Arc::new(InRelation::of(and([
+                    match_any("route", ["train"]),
+                    match_any("role", ["stop", ""]),
+                    not(and([match_any("disused", ["yes"]), match_any("abandoned", ["yes"])])),
+                    or([match_any("network", ["x"]), and([match_any("operator", ["y"]), match_any("ref", ["z"])])]),
+                ])))),
+            ]),
+        );
+    }
+
+    #[test]
+    fn test_in_relation_relation_test_ignores_role() {
+        let in_relation = InRelation::of(and([
+            match_any("route", ["bus"]),
+            match_any("role", ["stop"]),
+            not(match_any("role", ["platform"])),
+        ]));
+        assert_eq!(&match_any("route", ["bus"]), in_relation.relation_test());
+
+        let environment = Root::empty().description().for_input(ContextKind::ProcessRelation);
+        let reads_id = BooleanExpressionScript::script("relation.id == 1", &environment).unwrap();
+        let reads_role = BooleanExpressionScript::script("relation.role == 'stop'", &environment).unwrap();
+        let both = InRelation::of(and([reads_id.clone(), reads_role.clone()]));
+        assert_eq!(&reads_id, both.relation_test());
+        let negated = InRelation::of(and([reads_id.clone(), not(reads_role)]));
+        assert_eq!(&reads_id, negated.relation_test());
+    }
+
+    #[test]
+    fn test_in_relation_registers_filter() {
+        let root = fresh_root();
+        let expression = parse_in("__in_relation__:\n  route: bus\n", &root).unwrap();
+        let filters: Vec<Expression> =
+            root.in_relation_filters().into_iter().map(|f| Expression::Custom(Arc::new(f))).collect();
+        assert_eq!(vec![expression.simplify()], filters);
+    }
+
+    #[test]
+    fn test_in_relation_cannot_be_nested() {
+        assert!(parse_in("__in_relation__:\n  __in_relation__:\n    route: train\n", &fresh_root()).is_err());
+    }
+
+    #[test]
+    fn test_in_relation_must_test_relation() {
+        for filter in ["{}", "{ role: stop }", "'${ relation.role == \"stop\" }'"] {
+            assert!(parse_in(&format!("__in_relation__: {filter}"), &fresh_root()).is_err(), "{filter}");
+        }
+    }
+
+    #[test]
+    fn test_in_relation_any_relation() {
+        let root = fresh_root();
+        parse_in("__in_relation__:\n  type: __any__\n  role: stop\n", &root).unwrap();
+        assert_eq!(&match_field("type"), root.in_relation_filters()[0].relation_test());
     }
 }

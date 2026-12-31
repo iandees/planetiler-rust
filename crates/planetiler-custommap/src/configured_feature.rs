@@ -16,10 +16,11 @@ use planetiler_core::value::Value;
 use crate::boolean_expression_parser;
 use crate::config_expression_parser;
 use crate::configschema::{AttributeDefinition, FeatureGeometry, FeatureItem, FeatureLayer};
-use crate::contexts::{FeatureRef, Root, ScriptContext};
+use crate::contexts::{FEATURE_RELATIONS, FeatureRef, Root, ScriptContext};
 use crate::expression::ParseException;
 use crate::expression::config_expression::ConfigExpression;
 use crate::expression::script_environment::ScriptEnvironment;
+use crate::in_relation::InRelation;
 use crate::tag_value_producer::TagValueProducer;
 use crate::type_conversion::OutType;
 
@@ -36,6 +37,8 @@ pub struct ConfiguredFeature {
     feature_processors: Vec<Processor>,
     sources: HashSet<String>,
     split_at_intersections: bool,
+    /// The `__in_relation__` filters in `include_when`.
+    include_in_relation_filters: Vec<InRelation>,
 }
 
 impl fmt::Debug for ConfiguredFeature {
@@ -264,17 +267,30 @@ impl ConfiguredFeature {
         // Test to determine whether this type of geometry is included
         let geometry_test = geometry_type.feature_test();
         let process_feature_context = root_context.process_feature_description();
-        let builder = Builder {
-            tag_value_producer,
-            feature_post_match_context: root_context.feature_post_match_description(),
-            feature_attribute_context: root_context.feature_attribute_description(),
-        };
-
         // Test to determine whether this feature is included based on tagging
         let mut filter = match &feature.include_when {
             None => Expression::TRUE,
             Some(v) => boolean_expression_parser::parse(Some(v), tag_value_producer, &process_feature_context)?,
         };
+        let mut include_in_relation_filters: Vec<InRelation> = Vec::new();
+        filter.visit(&mut |e| {
+            if let Expression::Custom(custom) = e
+                && let Some(in_relation) = custom.as_any().downcast_ref::<InRelation>()
+                && !include_in_relation_filters.contains(in_relation)
+            {
+                include_in_relation_filters.push(in_relation.clone());
+            }
+        });
+        let with_relations = !include_in_relation_filters.is_empty();
+        let mut builder = Builder {
+            tag_value_producer,
+            feature_post_match_context: root_context.feature_post_match_description(),
+            feature_attribute_context: root_context.feature_attribute_description(),
+        };
+        if !with_relations {
+            builder.feature_post_match_context = builder.feature_post_match_context.without_relations();
+            builder.feature_attribute_context = builder.feature_attribute_context.without_relations();
+        }
         if !feature.source.is_empty() {
             filter = and([filter, or(feature.source.iter().map(|s| match_source(s)))]);
         }
@@ -286,7 +302,35 @@ impl ConfiguredFeature {
         }
         let tag_test = filter;
 
-        // Configure logic for each attribute in the output tile
+        let processors = Self::processors(&builder, layer, feature, root_context).map_err(|e| {
+            if !with_relations && e.0.contains(FEATURE_RELATIONS) {
+                ParseException::new(format!(
+                    "feature.relations needs an __in_relation__ filter in the feature's include_when. {e}"
+                ))
+            } else {
+                e
+            }
+        })?;
+
+        Ok(ConfiguredFeature {
+            layer: layer.id.clone(),
+            geometry: geometry_type,
+            geometry_test,
+            tag_test,
+            feature_processors: processors,
+            sources,
+            split_at_intersections: geometry_type == FeatureGeometry::SplitLine,
+            include_in_relation_filters,
+        })
+    }
+
+    /// Configures the logic for each attribute and property of the output feature.
+    fn processors(
+        builder: &Builder<'_>,
+        layer: &FeatureLayer,
+        feature: &FeatureItem,
+        root_context: &Root,
+    ) -> Result<Vec<Processor>, ParseException> {
         let mut processors: Vec<Option<Processor>> = Vec::new();
         for attribute in &feature.attributes {
             processors.push(Some(builder.attribute_processor(attribute)?));
@@ -312,7 +356,7 @@ impl ConfiguredFeature {
             })));
         }
 
-        Self::add_post_processing_implications(&builder, layer, feature, &mut processors, root_context)?;
+        Self::add_post_processing_implications(builder, layer, feature, &mut processors, root_context)?;
 
         // per-feature tolerance settings should take precedence over defaults from post-processing config
         processors.push(builder.make_feature_processor(feature.tolerance.as_ref(), OutType::Double, |f, v| {
@@ -358,15 +402,7 @@ impl ConfiguredFeature {
             },
         )?);
 
-        Ok(ConfiguredFeature {
-            layer: layer.id.clone(),
-            geometry: geometry_type,
-            geometry_test,
-            tag_test,
-            feature_processors: processors.into_iter().flatten().collect(),
-            sources,
-            split_at_intersections: geometry_type == FeatureGeometry::SplitLine,
-        })
+        Ok(processors.into_iter().flatten().collect())
     }
 
     /// Considers implications of post-processing on the feature's processors.
@@ -477,10 +513,11 @@ impl ConfiguredFeature {
             self.sources.is_empty()
                 || context.feature().and_then(|f: FeatureRef<'_>| f.source()).is_some_and(|s| self.sources.contains(s))
         );
+        let post_match = context.with_in_relation_filters(&self.include_in_relation_filters);
         let f = self.geometry.new_feature(features, &self.layer);
         if !f.is_empty() {
             for processor in &self.feature_processors {
-                processor(context, f);
+                processor(&post_match, f);
             }
         }
     }
