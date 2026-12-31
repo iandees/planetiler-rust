@@ -14,7 +14,8 @@ thread_local! {
 /// Gzip-compresses `input` with the default compression level (6).
 ///
 /// Uses libdeflate (a thread-local compressor) which is several times faster than zlib at the same level and
-/// produces a valid gzip stream of similar size; the bytes differ from Java's `GZIPOutputStream`.
+/// produces a valid gzip stream of similar size. Java also uses libdeflate at this level (upstream #1779), though
+/// different libdeflate versions may not produce the same bytes.
 pub fn gzip(input: &[u8]) -> io::Result<Vec<u8>> {
     COMPRESSOR.with(|c| {
         let mut compressor = c.borrow_mut();
@@ -25,7 +26,7 @@ pub fn gzip(input: &[u8]) -> io::Result<Vec<u8>> {
     })
 }
 
-/// Gzip-compresses `input` with zlib's deflate implementation at the default level (like Java's `Gzip.gzip`).
+/// Gzip-compresses `input` with zlib's deflate implementation at the default level (like Java's `GZIPOutputStream`).
 pub fn gzip_zlib(input: &[u8]) -> io::Result<Vec<u8>> {
     let mut encoder = GzEncoder::new(Vec::with_capacity(input.len()), Compression::default());
     encoder.write_all(input)?;

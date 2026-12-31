@@ -31,7 +31,8 @@ in every stage. Details, methodology and component benchmarks: [bench/RESULTS.md
   as maps, geometries normalized); it also reads MLT archives.
 - Each simple source file is opened once (Java opens it twice: once to count features, once to read), and large zip
   entries are inflated in parallel.
-- Gzip-compressed tiles use libdeflate, so compressed bytes differ from Java's (decoded tiles are the same).
+- Gzip-compressed tiles use libdeflate at level 6, as Java does since upstream #1779 (decoded tiles are the same;
+  compressed bytes can differ between libdeflate versions).
 - `mimalloc` is the default global allocator (`--no-default-features` for the system allocator).
 
 ## Layout
@@ -636,8 +637,7 @@ the encoder to the writer through a one-shot channel (Java's `CompletableFuture`
 order. Any failure aborts every queue; `UNKNOWN` compression returns an error up front. MVT encoding uses
 `VectorTile::encode_with_layer_stats` (same stats as `tile_size_stats::compute_tile_stats` without building prost
 structs), `--tile-format=mlt` uses `VectorTile::encode_mlt_with_layer_stats` (see "MLT output notes"), and tiles are
-compressed with `util::gzip::gzip` (thread-local libdeflate, level 6; bytes differ from Java's zlib but sizes are
-within ~0.5%). `TileWeights` implements `TileWeightSource`.
+compressed with `util::gzip::gzip` (thread-local libdeflate, level 6, like upstream since #1779). `TileWeights` implements `TileWeightSource`.
 
 **Testing harness** (`planetiler_core::testing`, not cfg-gated): `run_with_reader_features(&[("threads", "1")],
 vec![SimpleFeature..], |source, features| { .. })` (and `_and_post_process`, `_profile`, generic `run(args, |ctx|
