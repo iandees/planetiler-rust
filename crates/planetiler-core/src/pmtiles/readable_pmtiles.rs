@@ -121,8 +121,14 @@ impl ReadablePmtiles {
         self.read_dir(self.header.root_dir_offset, self.header.root_dir_length as usize)
     }
 
-    /// Depth-first iterator over run-length entries (expanding leaf directories lazily).
-    fn tile_entries(&self) -> anyhow::Result<impl Iterator<Item = anyhow::Result<Entry>> + '_> {
+    /// Returns the archived bytes that all tiles in `entry` share.
+    pub fn get_tile_data(&self, entry: &Entry) -> std::io::Result<Vec<u8>> {
+        self.get_bytes(self.header.tile_data_offset + entry.offset, entry.length as usize)
+    }
+
+    /// Returns every run of identical tiles in the archive, in the order the directories list them (leaf directories
+    /// are expanded lazily).
+    pub fn get_all_entries(&self) -> anyhow::Result<impl Iterator<Item = anyhow::Result<Entry>> + '_> {
         let mut stack: Vec<std::vec::IntoIter<Entry>> = vec![self.root_dir()?.into_iter()];
         Ok(std::iter::from_fn(move || {
             loop {
@@ -148,6 +154,10 @@ impl ReadablePmtiles {
 }
 
 impl ReadableTileArchive for ReadablePmtiles {
+    fn as_pmtiles(&self) -> Option<&ReadablePmtiles> {
+        Some(self)
+    }
+
     fn get_tile(&self, x: u32, y: u32, z: u32) -> anyhow::Result<Option<Vec<u8>>> {
         let tile_id = TileCoord::of_xyz(x, y, z).hilbert_encoded();
         let mut dir_offset = self.header.root_dir_offset;
@@ -171,7 +181,7 @@ impl ReadableTileArchive for ReadablePmtiles {
     }
 
     fn get_all_tile_coords(&self) -> anyhow::Result<ArchiveIter<'_, TileCoord>> {
-        Ok(Box::new(self.tile_entries()?.flat_map(|entry| -> Box<dyn Iterator<Item = anyhow::Result<TileCoord>>> {
+        Ok(Box::new(self.get_all_entries()?.flat_map(|entry| -> Box<dyn Iterator<Item = anyhow::Result<TileCoord>>> {
             match entry {
                 Ok(entry) => Box::new(
                     (entry.tile_id..entry.tile_id + entry.run_length as u64)
@@ -183,12 +193,12 @@ impl ReadableTileArchive for ReadablePmtiles {
     }
 
     fn get_all_tiles(&self) -> anyhow::Result<ArchiveIter<'_, Tile>> {
-        Ok(Box::new(self.tile_entries()?.flat_map(move |entry| -> Box<dyn Iterator<Item = anyhow::Result<Tile>>> {
+        Ok(Box::new(self.get_all_entries()?.flat_map(move |entry| -> Box<dyn Iterator<Item = anyhow::Result<Tile>>> {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(e) => return Box::new(std::iter::once(Err(e))),
             };
-            match self.get_bytes(self.header.tile_data_offset + entry.offset, entry.length as usize) {
+            match self.get_tile_data(&entry) {
                 Ok(data) => Box::new(
                     (entry.tile_id..entry.tile_id + entry.run_length as u64)
                         .map(move |id| Ok(Tile::new(TileCoord::hilbert_decode(id), data.clone()))),

@@ -1,6 +1,8 @@
 //! Port of `org.maplibre.mlt.converter.encodings.GeometryEncoder`, the space filling curves from
 //! `org.maplibre.mlt.converter.geometry` and `TessellationUtils`.
 
+use std::borrow::Cow;
+
 use geo_types::{Coord, Geometry, LineString, Polygon};
 
 use super::earcut;
@@ -9,9 +11,7 @@ use super::encoding::{
     PhysicalStreamType, StreamMetadata, put_varint, varint_size, zigzag,
 };
 use super::fastpfor;
-use super::integer_encoder::{
-    encode_int_stream, encode_morton_stream, encoded_int_size, encoded_int_size_below, encoded_morton_codes_size,
-};
+use super::integer_encoder::{encode_int_stream, encode_morton_stream};
 
 /// `GeometryType` ordinals.
 pub const POINT: i32 = 0;
@@ -20,6 +20,9 @@ pub const POLYGON: i32 = 2;
 pub const MULTIPOINT: i32 = 3;
 pub const MULTILINESTRING: i32 = 4;
 pub const MULTIPOLYGON: i32 = 5;
+
+/// `SpaceFillingCurve.MAX_SUPPORTED_RANGE`: the largest shifted coordinate the curves can encode (16 bits).
+const MAX_SUPPORTED_RANGE: i32 = 0xFFFF;
 
 /// `GeometryEncoder.EncodedGeometryColumn` (minus the unused `maxVertexValue`).
 pub struct EncodedGeometryColumn {
@@ -42,22 +45,20 @@ impl CurveParams {
         CurveParams { num_bits: num_bits as u32, coordinate_shift }
     }
 
-    /// `ZOrderCurve.encode`.
+    /// `SpaceFillingCurve.isRangeSupported`.
+    pub fn is_range_supported(min_vertex_value: i32, max_vertex_value: i32) -> bool {
+        let shift = CurveParams::new(min_vertex_value, max_vertex_value).coordinate_shift;
+        max_vertex_value.wrapping_add(shift) <= MAX_SUPPORTED_RANGE
+    }
+
+    /// `ZOrderCurve.encode`, for the up to 16 bits of a supported range.
     #[inline]
     pub fn morton(&self, x: i32, y: i32) -> i32 {
         let sx = x.wrapping_add(self.coordinate_shift);
         let sy = y.wrapping_add(self.coordinate_shift);
-        if self.num_bits <= 16 {
-            // the same bits, interleaved with masks instead of one bit at a time
-            let mask = (1u32 << self.num_bits) - 1;
-            return (interleave(sx as u32 & mask) | (interleave(sy as u32 & mask) << 1)) as i32;
-        }
-        let mut code = 0i32;
-        for i in 0..self.num_bits {
-            let bit = 1i32.wrapping_shl(i);
-            code |= (sx & bit).wrapping_shl(i) | (sy & bit).wrapping_shl(i + 1);
-        }
-        code
+        // the bits of x and y, interleaved with masks instead of one bit at a time
+        let mask = (1u32 << self.num_bits) - 1;
+        (interleave(sx as u32 & mask) | (interleave(sy as u32 & mask) << 1)) as i32
     }
 
     /// `HilbertCurve.encode` (`Hilbert.hilbertXYToIndex`).
@@ -176,10 +177,13 @@ impl Topology {
                     t.add_line_string(contains_polygon, line);
                 }
                 Geometry::Polygon(polygon) => {
+                    // Wind the rings before both storing and tessellating them, so the triangles index the vertices
+                    // as stored
+                    let polygon = wind(polygon);
                     t.geometry_types.push(POLYGON);
-                    t.flat_polygon(polygon);
+                    t.flat_polygon(&polygon);
                     if tessellate {
-                        let (indices, _) = tessellate_polygon(polygon, 0);
+                        let (indices, _) = tessellate_polygon(&polygon, 0);
                         t.num_triangles.push((indices.len() / 3) as i32);
                         t.index_buffer.extend(indices);
                     }
@@ -192,16 +196,17 @@ impl Topology {
                     }
                 }
                 Geometry::MultiPolygon(polygons) => {
+                    let polygons: Vec<Cow<Polygon<f64>>> = polygons.0.iter().map(wind).collect();
                     t.geometry_types.push(MULTIPOLYGON);
-                    t.num_geometries.push(polygons.0.len() as i32);
-                    for polygon in &polygons.0 {
+                    t.num_geometries.push(polygons.len() as i32);
+                    for polygon in &polygons {
                         t.flat_polygon(polygon);
                     }
                     if tessellate {
                         // The range of the values of the indices are created per MultiPolygon
                         let mut num_triangles = 0;
                         let mut num_vertices = 0;
-                        for polygon in &polygons.0 {
+                        for polygon in &polygons {
                             let (indices, n) = tessellate_polygon(polygon, num_vertices);
                             num_triangles += indices.len() / 3;
                             t.index_buffer.extend(indices);
@@ -223,6 +228,37 @@ impl Topology {
         }
         Ok(t)
     }
+}
+
+/// Sign of the surveyor's formula area of a closed ring, on the truncated coordinates.
+fn signed_area_sign(ring: &LineString<f64>) -> i128 {
+    ring.0
+        .windows(2)
+        .map(|w| {
+            let (a, b) = (&w[0], &w[1]);
+            (i128::from(a.x as i64) * i128::from(b.y as i64)) - (i128::from(b.x as i64) * i128::from(a.y as i64))
+        })
+        .sum::<i128>()
+        .signum()
+}
+
+/// `PolygonWinding.wind`: exterior rings get a non-negative area, holes a non-positive one (reversing a closed ring
+/// keeps its first vertex).
+fn wind(polygon: &Polygon<f64>) -> Cow<'_, Polygon<f64>> {
+    let exterior_reversed = signed_area_sign(polygon.exterior()) < 0;
+    if !exterior_reversed && polygon.interiors().iter().all(|hole| signed_area_sign(hole) <= 0) {
+        return Cow::Borrowed(polygon);
+    }
+    let reversed = |ring: &LineString<f64>, reverse: bool| {
+        let mut coords = ring.0.clone();
+        if reverse {
+            coords.reverse();
+        }
+        LineString(coords)
+    };
+    let exterior = reversed(polygon.exterior(), exterior_reversed);
+    let holes = polygon.interiors().iter().map(|hole| reversed(hole, signed_area_sign(hole) > 0)).collect();
+    Cow::Owned(Polygon::new(exterior, holes))
 }
 
 /// `TessellationUtils.tessellatePolygon`: earcut triangle indices (offset by `index_offset`) and the number of
@@ -262,29 +298,33 @@ fn zigzag_delta_encode_vertices(vertices: &[(i32, i32)]) -> Vec<i32> {
     out
 }
 
-/// `encodeVertexBuffer`: componentwise delta encoded vertices with the physical technique applied directly.
+/// `encodeVertexBuffer`: a stream of componentwise delta encoded vertices. With `fast_pfor`, varints are used instead
+/// if they are smaller.
 fn encode_vertex_buffer(out: &mut Vec<u8>, values: &[i32], fast_pfor: bool) {
-    let header = |out: &mut Vec<u8>, size: usize| {
+    let header = |out: &mut Vec<u8>, technique: PhysicalLevelTechnique, size: usize| {
         StreamMetadata::new(
             PhysicalStreamType::Data,
             Some(LogicalStreamType::Dictionary(DictionaryType::Vertex)),
             LogicalLevelTechnique::ComponentwiseDelta,
             LogicalLevelTechnique::None,
-            if fast_pfor { PhysicalLevelTechnique::FastPfor } else { PhysicalLevelTechnique::Varint },
+            technique,
             values.len() as u32,
             size as u32,
         )
         .encode_into(out)
     };
+    let varint_size: usize = values.iter().map(|&v| varint_size(v as u32)).sum();
     if fast_pfor {
         let encoded = fastpfor::encode(&values.iter().map(|&v| v as u32).collect::<Vec<_>>());
-        header(out, encoded.len());
-        out.extend_from_slice(&encoded);
-    } else {
-        header(out, values.iter().map(|&v| varint_size(v as u32)).sum());
-        for &v in values {
-            put_varint(out, v as u32);
+        if encoded.len() <= varint_size {
+            header(out, PhysicalLevelTechnique::FastPfor, encoded.len());
+            out.extend_from_slice(&encoded);
+            return;
         }
+    }
+    header(out, PhysicalLevelTechnique::Varint, varint_size);
+    for &v in values {
+        put_varint(out, v as u32);
     }
 }
 
@@ -296,6 +336,17 @@ fn length_stream(out: &mut Vec<u8>, values: &[i32], fast_pfor: bool, length_type
         false,
         PhysicalStreamType::Length,
         length_type.map(LogicalStreamType::Length),
+    );
+}
+
+fn offset_stream(out: &mut Vec<u8>, values: &[i32], fast_pfor: bool, offset_type: OffsetType) {
+    encode_int_stream(
+        out,
+        values,
+        fast_pfor,
+        false,
+        PhysicalStreamType::Offset,
+        Some(LogicalStreamType::Offset(offset_type)),
     );
 }
 
@@ -366,10 +417,10 @@ fn sort_keys(keys: &mut Vec<u64>) {
     *keys = from;
 }
 
-/// For sorted `keys` (see [`sort_key`]), calls `f(position, end)` for each key with the end (exclusive) of the run
-/// of keys with the same code.
-fn for_each_run_end(keys: &[u64], mut f: impl FnMut(usize, usize)) {
-    let mut start = 0;
+/// For sorted `keys` (see [`sort_key`]), calls `f(position, run, end)` for each key with the index and the end
+/// (exclusive) of the run of keys with the same code.
+fn for_each_run(keys: &[u64], mut f: impl FnMut(usize, usize, usize)) {
+    let (mut run, mut start) = (0, 0);
     while start < keys.len() {
         let code = keys[start] >> 32;
         let mut end = start + 1;
@@ -377,231 +428,124 @@ fn for_each_run_end(keys: &[u64], mut f: impl FnMut(usize, usize)) {
             end += 1;
         }
         for &k in &keys[start..end] {
-            f((k & 0xFFFF_FFFF) as usize, end);
+            f((k & 0xFFFF_FFFF) as usize, run, end);
         }
+        run += 1;
         start = end;
     }
 }
 
-/// The vertex buffer candidates of a geometry column: the plain (componentwise delta) vertex buffer, the Hilbert
-/// sorted "dictionary" and the sorted Morton codes, each with an offset stream.
-///
-/// Java computes all three and their encoded sizes for every column. Here the dictionaries are only built when
-/// needed and their offset streams only sized when the result can matter: a dictionary candidate is at least its
-/// vertex / code stream plus the smallest possible offset stream, and once that already reaches the plain size, the
-/// candidate can't be chosen ([`Dictionaries::dictionary_size`] / [`Dictionaries::morton_size`] then return
-/// `usize::MAX`, which compares like the real size in every decision below since the plain size is not larger).
-struct Dictionaries<'a> {
-    vertices: &'a [(i32, i32)],
-    fast_pfor: bool,
-    curve: CurveParams,
-    zigzag_delta_vertex_buffer: Vec<i32>,
-    plain_size: usize,
-    /// Sorted `hilbert << 32 | position` (see [`sort_key`]), the dictionary in Hilbert order and its stream size.
-    hilbert: Option<(Vec<u64>, Vec<i32>, usize)>,
-    /// Sorted `morton << 32 | position`, the sorted codes and the size of their stream.
-    morton: Option<(Vec<u64>, Vec<i32>, usize)>,
+/// `code << 32 | position` of every vertex, sorted (a stable sort by code).
+fn sorted_keys(vertices: &[(i32, i32)], code: impl Fn(i32, i32) -> i32) -> Vec<u64> {
+    let mut keys: Vec<u64> = Vec::with_capacity(vertices.len());
+    keys.extend(curve_codes(vertices, code).enumerate().map(|(i, c)| sort_key(c, i)));
+    sort_keys(&mut keys);
+    keys
 }
 
-impl<'a> Dictionaries<'a> {
-    fn new(vertices: &'a [(i32, i32)], fast_pfor: bool) -> Dictionaries<'a> {
-        let mut min = i32::MAX;
-        let mut max = i32::MIN;
-        for &(x, y) in vertices {
-            min = min.min(x).min(y);
-            max = max.max(x).max(y);
+/// The offset and vertex streams of the Hilbert sorted vertex dictionary (`addVerticesToDictionary`), or `None` if
+/// the vertices don't repeat at least twice on average.
+fn hilbert_dictionary(vertices: &[(i32, i32)], curve: CurveParams, fast_pfor: bool) -> Option<Vec<u8>> {
+    let keys = sorted_keys(vertices, |x, y| curve.hilbert(x, y));
+    let mut offsets = vec![0i32; vertices.len()];
+    let mut dictionary = Vec::new();
+    for_each_run(&keys, |position, run, _| {
+        offsets[position] = run as i32;
+        if run == dictionary.len() {
+            dictionary.push(vertices[position]);
         }
-        let curve = CurveParams::new(min, max);
-        let zigzag_delta_vertex_buffer = zigzag_delta_encode_vertices(vertices);
-        let plain_size = encoded_int_size(&zigzag_delta_vertex_buffer, fast_pfor, false);
-        Dictionaries { vertices, fast_pfor, curve, zigzag_delta_vertex_buffer, plain_size, hilbert: None, morton: None }
+    });
+    // the curve is a bijection over the supported range, so these are the distinct vertices
+    if vertices.len() < 2 * dictionary.len() {
+        return None;
     }
+    let mut out = Vec::new();
+    offset_stream(&mut out, &offsets, fast_pfor, OffsetType::Vertex);
+    encode_vertex_buffer(&mut out, &zigzag_delta_encode_vertices(&dictionary), fast_pfor);
+    Some(out)
+}
 
-    /// A lower bound of the size of an offset stream of `n > 0` values: varint plain / delta streams have at least
-    /// one byte per value and RLE ones at least a run and a value; any FastPFOR stream is at least two words.
-    fn min_offsets_size(&self) -> usize {
-        if self.fast_pfor { 8 } else { self.vertices.len().min(2) }
-    }
-
-    /// `addVerticesToDictionary`: a stable sort by hilbert index (Java does not actually remove duplicates here).
-    /// Sorting `hilbert << 32 | position` gives the stable order.
-    fn hilbert(&mut self) -> &(Vec<u64>, Vec<i32>, usize) {
-        self.hilbert.get_or_insert_with(|| {
-            let (vertices, curve) = (self.vertices, self.curve);
-            let mut keys: Vec<u64> = Vec::with_capacity(vertices.len());
-            keys.extend(curve_codes(vertices, |x, y| curve.hilbert(x, y)).enumerate().map(|(i, c)| sort_key(c, i)));
-            sort_keys(&mut keys);
-            let dictionary_vertices: Vec<(i32, i32)> =
-                keys.iter().map(|&k| vertices[(k & 0xFFFF_FFFF) as usize]).collect();
-            let zigzag_delta_vertex_dictionary = zigzag_delta_encode_vertices(&dictionary_vertices);
-            let size = encoded_int_size(&zigzag_delta_vertex_dictionary, self.fast_pfor, false);
-            (keys, zigzag_delta_vertex_dictionary, size)
-        })
-    }
-
-    /// Each vertex's offset is the last dictionary position of its Hilbert index (Java's index map keeps the last
-    /// put).
-    fn dictionary_offsets(&mut self) -> Vec<i32> {
-        let n = self.vertices.len();
-        let (keys, _, _) = self.hilbert();
-        let mut offsets = vec![0i32; n];
-        for_each_run_end(keys, |position, end| offsets[position] = end as i32 - 1);
-        offsets
-    }
-
-    /// Encoded size of the dictionary candidate, or `usize::MAX` if it is known to be at least the plain size.
-    fn dictionary_size(&mut self) -> usize {
-        let lower_bound = self.hilbert().2 + self.min_offsets_size();
-        if lower_bound >= self.plain_size {
-            return usize::MAX;
-        }
-        let vertices_size = self.hilbert().2;
-        let offsets = self.dictionary_offsets();
-        encoded_int_size_below(&offsets, self.fast_pfor, false, self.plain_size - vertices_size)
-            .map_or(usize::MAX, |size| size + vertices_size)
-    }
-
-    /// `addVerticesToMortonDictionary`: sorted morton codes, also without removing duplicates.
-    fn morton(&mut self) -> &(Vec<u64>, Vec<i32>, usize) {
-        self.morton.get_or_insert_with(|| {
-            let (vertices, curve) = (self.vertices, self.curve);
-            let mut keys: Vec<u64> = Vec::with_capacity(vertices.len());
-            keys.extend(curve_codes(vertices, |x, y| curve.morton(x, y)).enumerate().map(|(i, c)| sort_key(c, i)));
-            sort_keys(&mut keys);
-            let codes: Vec<i32> = keys.iter().map(|&k| (k >> 32) as u32 as i32 ^ i32::MIN).collect();
-            let size = encoded_morton_codes_size(&codes, self.fast_pfor);
-            (keys, codes, size)
-        })
-    }
-
-    fn morton_offsets(&mut self) -> Vec<i32> {
-        let n = self.vertices.len();
-        let (keys, _, _) = self.morton();
-        let mut offsets = vec![0i32; n];
-        for_each_run_end(keys, |position, end| offsets[position] = end as i32 - 1);
-        offsets
-    }
-
-    /// Encoded size of the Morton candidate, or `usize::MAX` if it is known to be at least the plain size.
-    fn morton_size(&mut self) -> usize {
-        let lower_bound = self.morton().2 + self.min_offsets_size();
-        if lower_bound >= self.plain_size {
-            return usize::MAX;
-        }
-        let codes_size = self.morton().2;
-        let offsets = self.morton_offsets();
-        encoded_int_size_below(&offsets, self.fast_pfor, false, self.plain_size - codes_size)
-            .map_or(usize::MAX, |size| size + codes_size)
-    }
+/// The offset and code streams of the Morton dictionary (`addVerticesToMortonDictionary`, which keeps duplicates).
+fn morton_dictionary(vertices: &[(i32, i32)], curve: CurveParams, fast_pfor: bool) -> Vec<u8> {
+    let keys = sorted_keys(vertices, |x, y| curve.morton(x, y));
+    let codes: Vec<i32> = keys.iter().map(|&k| (k >> 32) as u32 as i32 ^ i32::MIN).collect();
+    // each vertex's offset is the last position of its code (Java's index map keeps the last put)
+    let mut offsets = vec![0i32; vertices.len()];
+    for_each_run(&keys, |position, _, end| offsets[position] = end as i32 - 1);
+    let mut out = Vec::new();
+    offset_stream(&mut out, &offsets, fast_pfor, OffsetType::Vertex);
+    encode_morton_stream(&mut out, &codes, curve.num_bits, curve.coordinate_shift as u32, fast_pfor);
+    out
 }
 
 /// `GeometryEncoder.encodeGeometryColumn` (without feature sorting: `SortSettings.isSortable` is never set by
-/// Planetiler).
+/// Planetiler). With `tessellate`, a column of only polygons and multipolygons gets triangle and index streams (and,
+/// with `encode_polygon_outlines`, the topology streams).
 pub fn encode_geometry_column(
     geometries: &[&Geometry<f64>],
     fast_pfor: bool,
     use_morton_encoding: bool,
+    tessellate: bool,
+    encode_polygon_outlines: bool,
 ) -> anyhow::Result<EncodedGeometryColumn> {
-    let t = Topology::build(geometries, false)?;
-    let mut d = Dictionaries::new(&t.vertices, fast_pfor);
-    let plain_size = d.plain_size;
-    let dictionary_size = d.dictionary_size();
-    let morton_size = if use_morton_encoding { d.morton_size() } else { usize::MAX };
+    let t = Topology::build(geometries, tessellate)?;
+    let mut plain = Vec::new();
+    encode_vertex_buffer(&mut plain, &zigzag_delta_encode_vertices(&t.vertices), fast_pfor);
+
     let mut out = Vec::new();
-    let num_streams = encode_topology(&mut out, &t, fast_pfor);
-    if plain_size <= dictionary_size && (!use_morton_encoding || plain_size <= morton_size) {
-        encode_vertex_buffer(&mut out, &d.zigzag_delta_vertex_buffer, fast_pfor);
-        Ok(EncodedGeometryColumn { num_streams: num_streams + 1, encoded: out })
-    } else if dictionary_size < plain_size && (!use_morton_encoding || dictionary_size <= morton_size) {
-        encode_vertex_dictionary(&mut out, &mut d, fast_pfor);
-        Ok(EncodedGeometryColumn { num_streams: num_streams + 2, encoded: out })
-    } else {
-        encode_int_stream(
-            &mut out,
-            &d.morton_offsets(),
-            fast_pfor,
-            false,
-            PhysicalStreamType::Offset,
-            Some(LogicalStreamType::Offset(OffsetType::Vertex)),
-        );
-        let curve = d.curve;
-        encode_morton_stream(&mut out, &d.morton().1, curve.num_bits, curve.coordinate_shift as u32, fast_pfor);
-        Ok(EncodedGeometryColumn { num_streams: num_streams + 2, encoded: out })
-    }
-}
-
-fn encode_vertex_dictionary(out: &mut Vec<u8>, d: &mut Dictionaries, fast_pfor: bool) {
-    encode_int_stream(
-        out,
-        &d.dictionary_offsets(),
-        fast_pfor,
-        false,
-        PhysicalStreamType::Offset,
-        Some(LogicalStreamType::Offset(OffsetType::Vertex)),
-    );
-    encode_vertex_buffer(out, &d.hilbert().1, fast_pfor);
-}
-
-/// Geometry types, then the non-empty geometries / parts / rings streams. Returns the number of streams written.
-fn encode_topology(out: &mut Vec<u8>, t: &Topology, fast_pfor: bool) -> u32 {
-    length_stream(out, &t.geometry_types, fast_pfor, None);
+    length_stream(&mut out, &t.geometry_types, fast_pfor, None);
     let mut num_streams = 1;
-    for (values, length_type) in [
-        (&t.num_geometries, LengthType::Geometries),
-        (&t.num_parts, LengthType::Parts),
-        (&t.num_rings, LengthType::Rings),
-    ] {
+    let mut topology_stream = |out: &mut Vec<u8>, values: &[i32], length_type: LengthType| {
         if !values.is_empty() {
             length_stream(out, values, fast_pfor, Some(length_type));
             num_streams += 1;
         }
+    };
+    // Pre-tessellation is only used if all geometries in the column are Polygons or MultiPolygons
+    let pretessellated = tessellate && t.geometry_types.iter().all(|&g| g == POLYGON || g == MULTIPOLYGON);
+    if !pretessellated || encode_polygon_outlines {
+        topology_stream(&mut out, &t.num_geometries, LengthType::Geometries);
+        topology_stream(&mut out, &t.num_parts, LengthType::Parts);
+        topology_stream(&mut out, &t.num_rings, LengthType::Rings);
     }
-    num_streams
-}
+    if pretessellated {
+        topology_stream(&mut out, &t.num_triangles, LengthType::Triangles);
+        if !t.index_buffer.is_empty() {
+            offset_stream(&mut out, &t.index_buffer, fast_pfor, OffsetType::Index);
+            num_streams += 1;
+        }
+        out.extend_from_slice(&plain);
+        return Ok(EncodedGeometryColumn { num_streams: num_streams + 1, encoded: out });
+    }
 
-/// `GeometryEncoder.encodePretessellatedGeometryColumn`.
-pub fn encode_pretessellated_geometry_column(
-    geometries: &[&Geometry<f64>],
-    fast_pfor: bool,
-    encode_polygon_outlines: bool,
-) -> anyhow::Result<EncodedGeometryColumn> {
-    let t = Topology::build(geometries, true)?;
-    let mut d = Dictionaries::new(&t.vertices, fast_pfor);
-    let mut out = Vec::new();
-    // Currently use pre-tessellation only if all geometries in a FeatureTable are Polygons or MultiPolygons
-    let only_polygons = t.geometry_types.iter().all(|&g| g == POLYGON || g == MULTIPOLYGON);
-    if only_polygons {
-        length_stream(&mut out, &t.geometry_types, fast_pfor, None);
-        let num_streams = if encode_polygon_outlines {
-            length_stream(&mut out, &t.num_geometries, fast_pfor, Some(LengthType::Geometries));
-            length_stream(&mut out, &t.num_parts, fast_pfor, Some(LengthType::Parts));
-            length_stream(&mut out, &t.num_rings, fast_pfor, Some(LengthType::Rings));
-            7
-        } else {
-            4
-        };
-        length_stream(&mut out, &t.num_triangles, fast_pfor, Some(LengthType::Triangles));
-        encode_int_stream(
-            &mut out,
-            &t.index_buffer,
-            fast_pfor,
-            false,
-            PhysicalStreamType::Offset,
-            Some(LogicalStreamType::Offset(OffsetType::Index)),
-        );
-        encode_vertex_buffer(&mut out, &d.zigzag_delta_vertex_buffer, fast_pfor);
-        return Ok(EncodedGeometryColumn { num_streams, encoded: out });
+    let (mut min, mut max) = (i32::MAX, i32::MIN);
+    for &(x, y) in &t.vertices {
+        min = min.min(x).min(y);
+        max = max.max(x).max(y);
     }
-    let num_streams = encode_topology(&mut out, &t, fast_pfor);
-    if d.plain_size <= d.dictionary_size() && d.plain_size <= d.morton_size() {
-        encode_vertex_buffer(&mut out, &d.zigzag_delta_vertex_buffer, fast_pfor);
-        Ok(EncodedGeometryColumn { num_streams: num_streams + 1, encoded: out })
+    let (mut dictionary, mut morton) = (None, None);
+    if CurveParams::is_range_supported(min, max) {
+        let curve = CurveParams::new(min, max);
+        dictionary = hilbert_dictionary(&t.vertices, curve, fast_pfor);
+        // the Morton dictionary is only tried along with the Hilbert one
+        if use_morton_encoding && dictionary.is_some() {
+            morton = Some(morton_dictionary(&t.vertices, curve, fast_pfor));
+        }
+    }
+    // A dictionary has to be strictly smaller than both other candidates
+    let smaller = |a: &Option<Vec<u8>>, b: &Option<Vec<u8>>| {
+        a.as_ref().is_some_and(|a| a.len() < plain.len() && b.as_ref().is_none_or(|b| a.len() < b.len()))
+    };
+    let chosen = if smaller(&dictionary, &morton) {
+        dictionary.as_ref()
+    } else if smaller(&morton, &dictionary) {
+        morton.as_ref()
     } else {
-        // Java only considers morton encoding here when useMortonEncoding is set, which it never is for
-        // pre-tessellated columns
-        encode_vertex_dictionary(&mut out, &mut d, fast_pfor);
-        Ok(EncodedGeometryColumn { num_streams: num_streams + 2, encoded: out })
-    }
+        None
+    };
+    out.extend_from_slice(chosen.map_or(&plain[..], |c| c));
+    num_streams += if chosen.is_some() { 2 } else { 1 };
+    Ok(EncodedGeometryColumn { num_streams, encoded: out })
 }
 
 #[cfg(test)]
@@ -651,7 +595,7 @@ mod tests {
             }
             code
         };
-        for (min, max) in [(0, 0), (0, 1), (0, 4095), (0, 4096), (-128, 4223), (-1000, 70_000), (0, 65_535)] {
+        for (min, max) in [(0, 0), (0, 1), (0, 4095), (0, 4096), (-128, 4223), (-1000, 60_000), (0, 65_535)] {
             let c = CurveParams::new(min, max);
             for x in (min..=max).step_by(((max - min) as usize / 300).max(1)) {
                 for y in [min, max, (min + max) / 2, x, max - (x - min)] {

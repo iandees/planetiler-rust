@@ -244,3 +244,28 @@ fn test_full_world_polygon_multithreaded_compact() {
     assert_eq!(5461 + 4usize.pow(7), results.tiles.len());
     assert!(results.tile_data_count < 1000, "{}", results.tile_data_count);
 }
+
+#[test]
+fn test_skip_zooms() {
+    let lat = get_world_lat(0.5 + Z14_WIDTH / 2.0);
+    let lng = get_world_lon(0.5 + Z14_WIDTH / 2.0);
+    let results = run_with_reader_features_and_post_process(
+        &[("threads", "1"), ("skip-zooms", "13")],
+        vec![new_reader_feature(new_point(lng, lat), tags! {"attr" => "value"})],
+        |_, features| {
+            features.point("layer").set_zoom_range(12, 14).inherit_attr_from_source("attr");
+        },
+        |_, zoom, _| {
+            assert_ne!(13, zoom, "skipped zoom should not be post-processed");
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        vec![TileCoord::of_xyz(1 << 11, 1 << 11, 12), TileCoord::of_xyz(1 << 13, 1 << 13, 14)],
+        results.tiles.keys().copied().collect::<Vec<_>>()
+    );
+    assert_eq!(Some("0"), results.metadata.get("minzoom").map(String::as_str));
+    assert_eq!(Some("14"), results.metadata.get("maxzoom").map(String::as_str));
+}

@@ -2,6 +2,7 @@
 //!
 //! Fields are the snake_case equivalent of the Java record components.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -27,6 +28,8 @@ pub struct PlanetilerConfig {
     pub minzoom: u32,
     pub maxzoom: u32,
     pub maxzoom_for_rendering: u32,
+    /// Zoom levels strictly between `minzoom` and `maxzoom` that are never rendered (`--skip-zooms`).
+    pub skip_zooms: BTreeSet<u32>,
     pub force: bool,
     pub append: bool,
     pub compress_temp_storage: bool,
@@ -82,11 +85,38 @@ pub struct PlanetilerConfig {
 }
 
 const STORAGE_IDS: &str = "[ram, mmap, direct]";
-const NODE_MAP_TYPE_IDS: &str = "[noop, sortedtable, sparsearray, array]";
+const NODE_MAP_TYPE_IDS: &str = "[noop, compact, array]";
 const APPEND_FORMATS: &str = "[files, csv, tsv, proto, pbf, json]";
 
 fn to_u32(value: i32, name: &str) -> anyhow::Result<u32> {
     u32::try_from(value).map_err(|_| anyhow::anyhow!("{name} must be >= 0, was {value}"))
+}
+
+/// Parses one `--skip-zooms` bound: one or two ASCII digits.
+fn parse_skip_zoom_bound(value: &str) -> Option<u32> {
+    if value.len() > 2 || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
+/// Parses the `--skip-zooms` list of zooms and inclusive ranges, for example `1,3-5,9`.
+fn parse_skip_zooms(tokens: &[String]) -> anyhow::Result<BTreeSet<u32>> {
+    let mut result = BTreeSet::new();
+    for token in tokens {
+        let (start, end) = match token.split_once('-') {
+            Some((start, end)) => (start.trim_end(), end.trim_start()),
+            None => (token.as_str(), token.as_str()),
+        };
+        let (Some(start), Some(end)) = (parse_skip_zoom_bound(start), parse_skip_zoom_bound(end)) else {
+            anyhow::bail!("--skip-zooms: expected comma-separated zooms or ranges like 1,3-5,9, got \"{token}\"");
+        };
+        if end < start {
+            anyhow::bail!("--skip-zooms: range start must be <= end, got \"{token}\"");
+        }
+        result.extend(start..=end);
+    }
+    Ok(result)
 }
 
 fn to_usize(value: i32, name: &str) -> anyhow::Result<usize> {
@@ -155,6 +185,14 @@ impl PlanetilerConfig {
             &format!("maximum zoom level up to {MAX_MAXZOOM}"),
             DEFAULT_MAXZOOM as i32,
         )?;
+        let skip_zooms = parse_skip_zooms(&arguments.get_list::<&str>(
+            "skip_zooms",
+            "comma-separated interior zoom levels or ranges (strictly between minzoom and maxzoom) to skip, for \
+             example 1,3-5,9. Skipped zooms are never rendered, post-processed, encoded, or written. NOTE: Clients \
+             such as MapLibre still request an interior zoom when source maxzoom is higher: a missing tile is a \
+             sparse pyramid, and a 404 overzooms the parent tile rather than a child.",
+            &[],
+        ))?;
         let render_maxzoom = arguments.get_integer(
             "render_maxzoom",
             &format!("maximum rendering zoom level up to {MAX_MAXZOOM}"),
@@ -168,6 +206,14 @@ impl PlanetilerConfig {
         }
         if maxzoom > MAX_MAXZOOM as i32 {
             anyhow::bail!("Max zoom must be <= {MAX_MAXZOOM}, was {maxzoom}");
+        }
+        if let Some(zoom) =
+            skip_zooms.iter().find(|&&z| i64::from(z) <= minzoom.into() || i64::from(z) >= maxzoom.into())
+        {
+            anyhow::bail!(
+                "--skip-zooms must be strictly between minzoom ({minzoom}) and maxzoom ({maxzoom}), was {zoom}; change \
+                 --minzoom or --maxzoom instead"
+            );
         }
         let tmp_dir = arguments.file("tmpdir|tmp", "temp directory", PathBuf::from("data").join("tmp"));
         let extra_name_tags =
@@ -223,16 +269,22 @@ impl PlanetilerConfig {
         )?;
         let node_map_type = arguments.get_string(
             "nodemap_type",
-            &format!("type of node location map, one of {NODE_MAP_TYPE_IDS}"),
-            "sparsearray",
+            &format!(
+                "type of node location map, one of {NODE_MAP_TYPE_IDS}; array is faster only with --nodemap-storage=ram on \
+                 machines with plenty of RAM"
+            ),
+            "compact",
         );
         let node_map_storage = arguments.get_string(
             "nodemap_storage",
             &format!("storage for node location map, one of {STORAGE_IDS}"),
             &default_temp_storage,
         );
-        let node_map_madvise =
-            arguments.get_boolean("nodemap_madvise", "use linux madvise(random) for node locations", default_madvise);
+        let node_map_madvise = arguments.get_boolean(
+            "nodemap_madvise",
+            "use madvise for node locations: random access, and prefetch for the array map (mmap storage only)",
+            default_madvise,
+        );
         let multipolygon_geometry_storage = arguments.get_string(
             "multipolygon_geometry_storage",
             &format!("storage for multipolygon geometries, one of {STORAGE_IDS}"),
@@ -448,6 +500,7 @@ impl PlanetilerConfig {
             minzoom: to_u32(minzoom, "minzoom")?,
             maxzoom: to_u32(maxzoom, "maxzoom")?,
             maxzoom_for_rendering: to_u32(render_maxzoom, "render_maxzoom")?,
+            skip_zooms,
             force,
             append,
             compress_temp_storage,
@@ -500,6 +553,11 @@ impl PlanetilerConfig {
         })
     }
 
+    /// Whether `--skip-zooms` excludes `zoom` from the output.
+    pub fn skip_zoom(&self, zoom: u32) -> bool {
+        self.skip_zooms.contains(&zoom)
+    }
+
     /// Minimum feature size in tile pixels to emit at `zoom`.
     pub fn min_feature_size(&self, zoom: u32) -> f64 {
         if zoom >= self.maxzoom_for_rendering {
@@ -546,7 +604,7 @@ mod tests {
         assert_eq!(PathBuf::from("data").join("tmp"), config.tmp_dir);
         assert_eq!(PathBuf::from("data").join("tile_weights.tsv.gz"), config.tile_weights);
         assert_eq!("mmap", config.node_map_storage);
-        assert_eq!("sparsearray", config.node_map_type);
+        assert_eq!("compact", config.node_map_type);
         assert_eq!(TileCompression::Gzip, config.tile_compression);
         assert_eq!(TileFormat::Mvt, config.tile_format);
         assert_eq!(1024 * 1024, config.tile_warning_size_bytes);
@@ -615,6 +673,61 @@ mod tests {
 
     fn config(args: &[&str]) -> anyhow::Result<PlanetilerConfig> {
         PlanetilerConfig::from(&Arguments::from_args(args))
+    }
+
+    #[test]
+    fn skip_zooms_parsing() {
+        let empty = config(&["--skip-zooms="]).unwrap();
+        assert!(empty.skip_zooms.is_empty());
+        assert!(!empty.skip_zoom(13));
+
+        let parsed = config(&["--skip-zooms= 11 , 13 , 13 "]).unwrap();
+        assert_eq!(BTreeSet::from([11, 13]), parsed.skip_zooms);
+        assert!(parsed.skip_zoom(11));
+        assert!(parsed.skip_zoom(13));
+        assert!(!parsed.skip_zoom(12));
+    }
+
+    #[test]
+    fn skip_zooms_ranges() {
+        for (arg, expected) in [
+            ("1,3-5,9", vec![1, 3, 4, 5, 9]),
+            ("3-3", vec![3]),
+            ("3-5,4-6", vec![3, 4, 5, 6]),
+            (" 3 - 5 , 9 ", vec![3, 4, 5, 9]),
+            ("1-13", (1..=13).collect()),
+        ] {
+            let config = PlanetilerConfig::from(&Arguments::of_pairs([("skip_zooms", arg)])).unwrap();
+            assert_eq!(expected.into_iter().collect::<BTreeSet<u32>>(), config.skip_zooms, "{arg}");
+        }
+    }
+
+    #[test]
+    fn rejects_skip_zoom_at_minzoom_or_maxzoom() {
+        for (arg, hint) in [("--skip-zooms=0", "--minzoom"), ("--skip-zooms=14", "--maxzoom")] {
+            let error = config(&[arg]).unwrap_err().to_string();
+            assert!(error.contains(hint), "{error}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_skip_zooms() {
+        for args in [
+            "--minzoom=5 --maxzoom=10 --skip-zooms=5",
+            "--minzoom=5 --maxzoom=10 --skip-zooms=10",
+            "--skip-zooms=abc",
+            "--skip-zooms=5-3",
+            "--skip-zooms=3-",
+            "--skip-zooms=-3",
+            "--skip-zooms=+3",
+            "--skip-zooms=3-4-5",
+            "--skip-zooms=0-3",
+            "--skip-zooms=12-14",
+            "--skip-zooms=1-2000000000",
+        ] {
+            let args: Vec<&str> = args.split_whitespace().collect();
+            assert!(config(&args).is_err(), "{args:?}");
+        }
     }
 
     #[test]

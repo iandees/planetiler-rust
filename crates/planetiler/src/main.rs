@@ -8,6 +8,7 @@
 //! planetiler path/to/schema.yml                         # same as custom --schema=...
 //! planetiler example-toilets --osm-path=monaco.osm.pbf
 //! planetiler verify schema.yml [--watch]               # check a schema against its examples
+//! planetiler check output.pmtiles                     # look for invalid polygons and other problems
 //! planetiler compare a.mbtiles b.mbtiles
 //! ```
 
@@ -139,6 +140,11 @@ fn top_osm_tiles(args: &[String]) -> anyhow::Result<ExitCode> {
     ok(planetiler_core::util::top_osm_tiles::main(args))
 }
 
+fn check(args: &[String]) -> anyhow::Result<ExitCode> {
+    let code = planetiler_core::check::main(args)?;
+    Ok(ExitCode::from(code as u8))
+}
+
 fn compare(args: &[String]) -> anyhow::Result<ExitCode> {
     let code = planetiler_core::util::compare_archives::main(args)?;
     Ok(ExitCode::from(code as u8))
@@ -173,6 +179,8 @@ const ENTRY_POINTS: &[(&str, EntryPoint)] = &[
     ("verify-monaco", verify_monaco),
     ("stats", stats),
     ("top-osm-tiles", top_osm_tiles),
+    ("check", check),
+    ("validate", check),
     ("compare", compare),
     ("version", version),
 ];
@@ -218,6 +226,7 @@ Common options:
   -q, --quiet                   only log warnings, errors and where the output went
 
 Other commands:
+  check <archive>        check a tile archive for problems like invalid polygons
   compare <a> <b>        compare two tile archives
   stats --input=<a>      tile size statistics for an archive
   verify <schema.yml>    run a YAML schema's tests

@@ -331,17 +331,6 @@ impl<'a> ForWorker<'a> {
         self.advance(phase, true, false)
     }
 
-    /// Same as calling [`ForWorker::arrive_and_wait_for_others`] `n` times.
-    #[inline]
-    pub fn arrive_and_wait_for_others_many(&mut self, phase: Phase, n: usize) -> anyhow::Result<()> {
-        if n > 0 {
-            self.advance(phase, true, false)?;
-            self.count += n as i64 - 1;
-            self.counts.0[self.current_phase as usize].store(self.count, Ordering::Relaxed);
-        }
-        Ok(())
-    }
-
     /// Mark this worker as done (Java `close()`).
     pub fn close(&mut self) -> anyhow::Result<()> {
         self.advance(Phase::Done, false, false)

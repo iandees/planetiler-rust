@@ -363,6 +363,10 @@ impl Profile for OpenMapTilesProfile {
         self.forwarding.post_process_layer_features(layer, zoom, items)
     }
 
+    fn post_process_every_tile(&self) -> bool {
+        self.forwarding.post_process_every_tile()
+    }
+
     fn post_process_tile_features(&self, tile_coord: TileCoord, layers: &mut LayerFeatures) -> GeometryResult<()> {
         self.forwarding.post_process_tile_features(tile_coord, layers)
     }

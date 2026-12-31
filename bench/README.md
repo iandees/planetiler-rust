@@ -3,9 +3,9 @@
 Machine: Apple Silicon, 15 cores, 48 GB RAM, macOS (Darwin 25.6).
 Java: OpenJDK 25.0.4.1 (Homebrew), planetiler `d88cf89`.
 
-- `java/` — Java-side benchmark programs that have no upstream equivalent, plus `MltReference.java` (re-encodes the
-  tiles of an MVT mbtiles to MLT exactly like Java Planetiler, for byte comparisons with the Rust
-  `mlt_reference` binary, whose `bench` subcommand times MLT encoding alone; see PORTING.md "MLT output notes"), and
+- `java/` — Java-side benchmark programs that have no upstream equivalent, plus `MltReference.java` (encodes the
+  tiles of an MVT mbtiles, dumped by `mlt_reference dump`, to MLT like Java Planetiler, for byte comparisons with the
+  Rust `mlt_reference` binary, whose `bench` subcommand times MLT encoding alone; see PORTING.md "MLT output notes"), and
   `SnapRoundCases.java` (generates the expected `snapAndFixPolygon` / `GeometryPrecisionReducer` outputs in
   `crates/planetiler-core/tests/resources/snapround/`).
 - `mlt-core-check/` — standalone crate (not in the workspace) that decodes MLT tiles with the official `mlt-core` crate

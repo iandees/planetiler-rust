@@ -475,8 +475,8 @@ mod tests {
         let entry1 = &stats[0];
         assert_eq!("a", entry1.layer);
         assert_eq!(2, entry1.layer_features);
-        assert_eq!(85, entry1.layer_bytes);
-        assert_eq!(41, entry1.layer_attr_bytes);
+        assert_eq!(73, entry1.layer_bytes);
+        assert_eq!(30, entry1.layer_attr_bytes);
         assert_eq!(2, entry1.layer_attr_keys);
         assert_eq!(3, entry1.layer_attr_values);
         let entry2 = &stats[1];
@@ -486,7 +486,7 @@ mod tests {
         let formatted = new_thread_local_serializer().format_output_rows(TileCoord::of_xyz(1, 2, 3), 999, &stats);
         assert_eq!(
             "z\tx\ty\thilbert\tarchived_tile_bytes\tlayer\tlayer_bytes\tlayer_features\tlayer_geometries\tlayer_attr_bytes\tlayer_attr_keys\tlayer_attr_values\n\
-             3\t1\t2\t34\t999\ta\t85\t2\t2\t41\t2\t3\n\
+             3\t1\t2\t34\t999\ta\t73\t2\t2\t30\t2\t3\n\
              3\t1\t2\t34\t999\tb\t25\t1\t1\t0\t0\t0",
             (header_row() + &formatted.join("")).trim()
         );
@@ -551,14 +551,14 @@ mod tests {
         assert_eq!("a", entry1.layer);
         assert_eq!(2, entry1.layer_features);
         assert_eq!(95, entry1.layer_bytes);
-        assert_eq!(50, entry1.layer_attr_bytes);
+        assert_eq!(51, entry1.layer_attr_bytes);
         assert_eq!(2, entry1.layer_attr_keys);
         assert_eq!(2, entry1.layer_attr_values);
 
         let formatted = new_thread_local_serializer().format_output_rows(TileCoord::of_xyz(1, 2, 3), 999, &stats);
         assert_eq!(
             "z\tx\ty\thilbert\tarchived_tile_bytes\tlayer\tlayer_bytes\tlayer_features\tlayer_geometries\tlayer_attr_bytes\tlayer_attr_keys\tlayer_attr_values\n\
-             3\t1\t2\t34\t999\ta\t95\t2\t2\t50\t2\t2",
+             3\t1\t2\t34\t999\ta\t95\t2\t2\t51\t2\t2",
             (header_row() + &formatted.join("")).trim()
         );
         // and it decodes back to the flat properties

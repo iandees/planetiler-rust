@@ -48,6 +48,14 @@ pub trait Profile: Send + Sync {
     /// Allows the profile to extract any information it needs from a way during the first pass through OSM elements.
     fn preprocess_osm_way(&self, _way: &Way) {}
 
+    /// Return true to pass OSM nodes that have no tags as points to [`Profile::process_feature`].
+    ///
+    /// Most OSM nodes are untagged vertices of ways, so by default they are skipped and the profile only sees nodes
+    /// with at least one tag. Ways and relations still get the locations of their untagged nodes either way.
+    fn process_untagged_osm_nodes(&self) -> bool {
+        false
+    }
+
     /// Return true for this way to participate in way splitting at intersections. Profiles then ask for the split
     /// way instead of the full one using [`FeatureCollector::split_line`].
     fn split_osm_way_at_intersections(&self, _way: &Way) -> bool {
@@ -90,8 +98,19 @@ pub trait Profile: Send + Sync {
     /// or to remove a layer entirely from the output.
     ///
     /// Many threads invoke this concurrently. The default implementation leaves features unaltered.
+    ///
+    /// Skipped for a tile that has the same input features as the previous tile on the same zoom level (like large
+    /// ocean areas), which reuses that output. If the output depends on `_tile_coord` (for example to clip it to a
+    /// shape), also override [`Profile::post_process_every_tile`] to return true.
     fn post_process_tile_features(&self, _tile_coord: TileCoord, _layers: &mut LayerFeatures) -> GeometryResult<()> {
         Ok(())
+    }
+
+    /// Returns true if [`Profile::post_process_tile_features`] may return different output for two tiles with the
+    /// same input features, depending on where each tile is, so every tile has to be post-processed instead of reusing
+    /// the previous tile's output when their input features are the same.
+    fn post_process_every_tile(&self) -> bool {
+        false
     }
 
     /// The name of the generated tileset to put into the archive metadata. Defaults to the type name.
@@ -179,6 +198,9 @@ impl<P: Profile + ?Sized> Profile for Arc<P> {
     fn preprocess_osm_way(&self, way: &Way) {
         (**self).preprocess_osm_way(way)
     }
+    fn process_untagged_osm_nodes(&self) -> bool {
+        (**self).process_untagged_osm_nodes()
+    }
     fn split_osm_way_at_intersections(&self, way: &Way) -> bool {
         (**self).split_osm_way_at_intersections(way)
     }
@@ -195,6 +217,9 @@ impl<P: Profile + ?Sized> Profile for Arc<P> {
         items: &mut Vec<vector_tile::Feature>,
     ) -> GeometryResult<()> {
         (**self).post_process_layer_features(layer, zoom, items)
+    }
+    fn post_process_every_tile(&self) -> bool {
+        (**self).post_process_every_tile()
     }
     fn post_process_tile_features(&self, tile_coord: TileCoord, layers: &mut LayerFeatures) -> GeometryResult<()> {
         (**self).post_process_tile_features(tile_coord, layers)

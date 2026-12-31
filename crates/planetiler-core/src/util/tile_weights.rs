@@ -69,14 +69,21 @@ impl TileWeights {
     /// Duplicate entries are added together. If the file is missing or invalid, falls back to an embedded file with
     /// the top 50k OSM tiles.
     pub fn read_from_file(path: &Path) -> TileWeights {
+        Self::read_from_file_keeping(path, |_| true)
+    }
+
+    /// Like [`TileWeights::read_from_file`] but only keeps the weights of individual tiles that match `tiles_to_keep`.
+    ///
+    /// [`TileWeights::get_zoom_weight`] still sums every tile in the file.
+    pub fn read_from_file_keeping(path: &Path, tiles_to_keep: impl Fn(TileCoord) -> bool) -> TileWeights {
         let from_file = std::fs::File::open(path)
             .map_err(anyhow::Error::from)
-            .and_then(|f| Self::read_from(GzDecoder::new(std::io::BufReader::new(f))));
+            .and_then(|f| Self::read_from(GzDecoder::new(std::io::BufReader::new(f)), &tiles_to_keep));
         match from_file {
-            Ok(result) if !result.weights.is_empty() => return result,
+            Ok(result) if !result.is_empty() => return result,
             _ => tracing::debug!("Unable to load tile weights from {}, falling back to top 100k", path.display()),
         }
-        match Self::read_from(TOP_50K_OSM_TILES.as_bytes()) {
+        match Self::read_from(TOP_50K_OSM_TILES.as_bytes(), &tiles_to_keep) {
             Ok(result) => result,
             Err(e) => {
                 tracing::warn!("Unable to load top 100k tile weights, falling back to unweighted average: {e}");
@@ -85,7 +92,7 @@ impl TileWeights {
         }
     }
 
-    fn read_from(input: impl Read) -> anyhow::Result<TileWeights> {
+    fn read_from(input: impl Read, tiles_to_keep: impl Fn(TileCoord) -> bool) -> anyhow::Result<TileWeights> {
         let mut result = TileWeights::new();
         let mut lines = BufReader::new(input).lines();
         let Some(header) = lines.next().transpose()? else {
@@ -114,7 +121,14 @@ impl TileWeights {
                 let size = 1i64 << z;
                 let x = x.rem_euclid(size) as u32;
                 let y = y.rem_euclid(size) as u32;
-                result.put(TileCoord::of_xyz(x, y, z as u32), loads);
+                let coord = TileCoord::of_xyz(x, y, z as u32);
+                // only store weights of tiles that will be generated
+                if tiles_to_keep(coord) {
+                    result.put(coord, loads);
+                } else {
+                    // but still include in zoom totals so low zooms don't get overweighted
+                    *result.by_zoom.entry(coord.z).or_insert(0) += loads;
+                }
             }
         }
         Ok(result)
@@ -224,5 +238,29 @@ mod tests {
 
         std::fs::write(&file, gzip("z\tx\ty\tloads\n-1\t2\t-3\t4\n1\t2\t5\t4\n")).unwrap();
         assert_eq!(4, TileWeights::read_from_file(&file).get_weight(TileCoord::of_xyz(0, 1, 1)));
+    }
+
+    #[test]
+    fn read_from_file_only_keeps_matching_tiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("test.tsv.gz");
+        TileWeights::new()
+            .put(TileCoord::of_xyz(0, 0, 0), 1)
+            .put(TileCoord::of_xyz(0, 0, 1), 2)
+            .put(TileCoord::of_xyz(1, 0, 1), 3)
+            .write_to_file(&file)
+            .unwrap();
+
+        let read = TileWeights::read_from_file_keeping(&file, |tile| tile == TileCoord::of_xyz(1, 0, 1));
+        assert_eq!(0, read.get_weight(TileCoord::of_xyz(0, 0, 0)));
+        assert_eq!(0, read.get_weight(TileCoord::of_xyz(0, 0, 1)));
+        assert_eq!(3, read.get_weight(TileCoord::of_xyz(1, 0, 1)));
+        assert_eq!(1, read.get_zoom_weight(0));
+        assert_eq!(5, read.get_zoom_weight(1));
+
+        // no fallback to the embedded weights when every tile in the file gets filtered out
+        let none_kept = TileWeights::read_from_file_keeping(&file, |_| false);
+        assert_eq!(0, none_kept.get_weight(TileCoord::of_xyz(0, 0, 0)));
+        assert_eq!(5, none_kept.get_zoom_weight(1));
     }
 }

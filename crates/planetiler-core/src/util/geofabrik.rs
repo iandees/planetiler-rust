@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 
 use anyhow::bail;
 use indexmap::IndexMap;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 use crate::util::downloader::Downloader;
 use crate::util::edit_distance;
@@ -26,10 +26,24 @@ pub struct PropertiesJson {
     pub name: String,
     #[serde(default)]
     pub urls: BTreeMap<String, String>,
-    #[serde(rename = "iso3166-1:alpha2", default)]
+    #[serde(rename = "iso3166-1:alpha2", default, deserialize_with = "string_or_list")]
     pub iso3166_1: Option<Vec<String>>,
-    #[serde(rename = "iso3166-2", default)]
+    #[serde(rename = "iso3166-2", default, deserialize_with = "string_or_list")]
     pub iso3166_2: Option<Vec<String>>,
+}
+
+/// Geofabrik's index used to list ISO codes as arrays and has written plain strings since 2026-11, so accept both.
+fn string_or_list<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<String>>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrList {
+        String(String),
+        List(Vec<String>),
+    }
+    Ok(Option::<StringOrList>::deserialize(deserializer)?.map(|value| match value {
+        StringOrList::String(s) => vec![s],
+        StringOrList::List(list) => list,
+    }))
 }
 
 impl PropertiesJson {
@@ -243,6 +257,25 @@ mod tests {
         );
         stub.put(INDEX_URL, b"not json");
         assert!(fetch_index(&stub.downloader()).is_err());
+    }
+
+    #[test]
+    fn iso_codes_as_strings() {
+        let json = r#"{"type": "FeatureCollection", "features": [
+            {"type": "Feature", "properties": {"id": "afghanistan", "parent": "asia", "name": "Afghanistan",
+              "iso3166-1:alpha2": "AF",
+              "urls": {"pbf": "https://download.geofabrik.de/asia/afghanistan/afghanistan-latest.osm.pbf"}}},
+            {"type": "Feature", "properties": {"id": "us/georgia", "parent": "north-america", "name": "Georgia",
+              "iso3166-2": "US-GA",
+              "urls": {"pbf": "https://download.geofabrik.de/north-america/us/georgia/georgia-latest.osm.pbf"}}}
+          ]}"#;
+        let index = parse_index_json(json).unwrap();
+        for (search, expected) in [
+            ("af", "https://download.geofabrik.de/asia/afghanistan/afghanistan-latest.osm.pbf"),
+            ("us-ga", "https://download.geofabrik.de/north-america/us/georgia/georgia-latest.osm.pbf"),
+        ] {
+            assert_eq!(expected, search_index_for_download_url(search, &index).unwrap(), "{search}");
+        }
     }
 
     #[test]

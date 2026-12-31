@@ -90,11 +90,13 @@ fn roundtrip_points_and_attributes() {
 #[test]
 fn roundtrip_lines_and_polygons() {
     let square = |x: f64, y: f64, s: f64| ring(&[(x, y), (x + s, y), (x + s, y + s), (x, y + s)]);
+    // holes wind the other way from exterior rings (the encoder rewinds rings that don't)
+    let hole = |x: f64, y: f64, s: f64| ring(&[(x, y), (x, y + s), (x + s, y + s), (x + s, y)]);
     let features = vec![
         feature(1, Geometry::LineString(line(&[(0.0, 0.0), (10.0, 10.0), (20.0, 5.0)])), tags! {"kind" => "road"}),
         feature(
             2,
-            Geometry::Polygon(Polygon::new(square(0.0, 0.0, 100.0), vec![square(10.0, 10.0, 20.0)])),
+            Geometry::Polygon(Polygon::new(square(0.0, 0.0, 100.0), vec![hole(10.0, 10.0, 20.0)])),
             tags! {"kind" => "building"},
         ),
         feature(
@@ -121,7 +123,7 @@ fn roundtrip_lines_and_polygons() {
             let x = (i * 100) as f64;
             feature(
                 i,
-                Geometry::Polygon(Polygon::new(square(x, x, 80.0), vec![square(x + 10.0, x + 10.0, 5.0)])),
+                Geometry::Polygon(Polygon::new(square(x, x, 80.0), vec![hole(x + 10.0, x + 10.0, 5.0)])),
                 tags! {},
             )
         })
@@ -150,6 +152,37 @@ fn type_coercion() {
 }
 
 #[test]
+fn rewinds_polygon_rings() {
+    // both rings the wrong way round: the exterior with a negative area, the hole with a positive one
+    let exterior = ring(&[(0.0, 0.0), (0.0, 100.0), (100.0, 100.0), (100.0, 0.0)]);
+    let interior = ring(&[(10.0, 10.0), (30.0, 10.0), (30.0, 30.0), (10.0, 30.0)]);
+    let features = vec![feature(1, Geometry::Polygon(Polygon::new(exterior, vec![interior])), tags! {})];
+    let encoded = encode_tile(&tile(vec![("layer", features)]), true, &MltOptions::default()).unwrap();
+    let decoded = decoder::decode(&encoded).unwrap();
+    let expected = Polygon::new(
+        ring(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)]),
+        vec![ring(&[(10.0, 10.0), (10.0, 30.0), (30.0, 30.0), (30.0, 10.0)])],
+    );
+    assert_eq!(Geometry::Polygon(expected), decoded.layers[0].features[0].geometry);
+}
+
+#[test]
+fn skips_empty_geometries_and_marks_complete_columns_non_nullable() {
+    let empty = || Geometry::MultiLineString(MultiLineString::new(vec![]));
+    let features =
+        vec![feature(1, point(1.0, 1.0), tags! {"b" => 1, "a" => "x"}), feature(2, empty(), tags! {"b" => 2})];
+    let input = tile(vec![("layer", features), ("empty", vec![feature(1, empty(), tags! {})])]);
+    let metadata = create_tileset_metadata(&input, TypeMismatchPolicy::Fail, &[], true).unwrap();
+    let columns: Vec<(&str, bool)> =
+        metadata.feature_tables[0].columns.iter().map(|c| (c.name.as_str(), c.nullable)).collect();
+    // by name; only "b" is on every feature
+    assert_eq!(vec![("", false), ("", false), ("a", true), ("b", false)], columns);
+    let decoded = decoder::decode(&encode_tile(&input, true, &MltOptions::default()).unwrap()).unwrap();
+    assert_eq!(1, decoded.layers.len());
+    assert_eq!(1, decoded.layers[0].features.len());
+}
+
+#[test]
 fn int_upgrades() {
     let features = vec![
         feature(1, point(1.0, 1.0), tags! {"a" => 1, "b" => Value::Float(1.5)}),
@@ -175,10 +208,7 @@ fn long_and_negative_ids() {
         let encoded = encode_tile(&input, true, &MltOptions::default()).unwrap();
         let decoded = decoder::decode(&encoded).unwrap();
         let decoded_ids: Vec<Option<i64>> = decoded.layers[0].features.iter().map(|f| f.id).collect();
-        let expected: Vec<Option<i64>> = ids
-            .iter()
-            .map(|&id| Some(if (i32::MIN as i64..0).contains(&id) { id as u32 as i64 } else { id }))
-            .collect();
+        let expected: Vec<Option<i64>> = ids.iter().map(|&id| Some(id)).collect();
         assert_eq!(expected, decoded_ids);
     }
 }

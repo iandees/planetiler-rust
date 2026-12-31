@@ -237,6 +237,7 @@ pub fn run(
         &config,
         &stats,
     )?;
+    assert_passes_archive_check(&db);
     let tiles = get_tile_map_with_compression(&db, config.tile_compression)?;
     for features in tiles.values() {
         for feature in features {
@@ -246,6 +247,15 @@ pub fn run(
     let tile_data_count = if db.compact_db() { get_tiles_data_count(&db)? } else { 0 };
     let metadata = db.metadata()?.map(|m| m.to_map()).unwrap_or_default();
     Ok(PlanetilerResults { tiles, metadata, tile_data_count })
+}
+
+/// Panics if [`check_archive`](crate::check::check_archive) finds any problem in `archive` (Java
+/// `TestUtils.assertPassesArchiveCheck`).
+pub fn assert_passes_archive_check(archive: &dyn ReadableTileArchive) {
+    let result = crate::check::check_archive(archive, &PlanetilerConfig::defaults(), 5).expect("archive check");
+    assert_eq!(Vec::<String>::new(), result.archive_problems);
+    let examples: Vec<String> = result.findings.examples().iter().map(ToString::to_string).collect();
+    assert_eq!(Vec::<String>::new(), examples);
 }
 
 /// Processes `features` with `profile` and writes the rendered features into the feature group (Java
@@ -300,7 +310,7 @@ pub fn process_osm_features(ctx: &RunContext<'_>, elements: &[OsmElement]) -> an
     let reader = OsmReader::new_in_memory_multipolygons(
         "osm",
         osm_elements_block_source(elements),
-        Arc::from(long_long_map::new_in_memory_sorted_table()),
+        Arc::from(long_long_map::new_in_memory()),
         ctx.profile_arc.clone(),
         InMemoryStats::arc(),
     );

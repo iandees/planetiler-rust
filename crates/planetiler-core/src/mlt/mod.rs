@@ -1,10 +1,10 @@
-//! MapLibre Tile (MLT) encoding: a port of the parts of the Java MLT library (`org.maplibre:mlt:0.0.10`, Apache-2.0,
-//! [maplibre-tile-spec](https://github.com/maplibre/maplibre-tile-spec) `java/` at tag `java-v0.0.10`) that
+//! MapLibre Tile (MLT) encoding: a port of the parts of the Java MLT library (`org.maplibre:mlt:0.0.13`, Apache-2.0,
+//! [maplibre-tile-spec](https://github.com/maplibre/maplibre-tile-spec) `java/`) that
 //! Planetiler uses, so that Rust produces the same bytes as Java Planetiler.
 //!
 //! The encoder (`MltConverter.createTilesetMetadata` + `MltConverter.convertMvt`) lives in [`converter`], with the
 //! stream encoders in [`integer_encoder`], [`string_encoder`], [`property_encoder`] and [`geometry_encoder`], and
-//! the third-party codecs the Java library pulls in ported alongside: [`fastpfor`] (JavaFastPFOR 0.3.10), [`fsst`]
+//! the third-party codecs the Java library pulls in ported alongside: [`fastpfor`] (JavaFastPFOR 0.3.16), [`fsst`]
 //! (the Java FSST implementation) and [`earcut`] (earcut4j 3.0.0). [`decoder`] decodes the subset of MLT these
 //! encoders produce, which is used for tests, `compare` and tile size stats.
 //!

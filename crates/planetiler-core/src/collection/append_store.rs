@@ -68,65 +68,6 @@ pub fn create_longs(storage: Storage, params: &StorageParams) -> anyhow::Result<
     })
 }
 
-/// An array of longs that uses 4 bytes to represent each long by using a list of [`Ints`] arrays. Only suitable for
-/// values less than ~20 billion (i.e. OSM node IDs) that are appended in ascending order.
-pub struct SmallLongs {
-    ints: Vec<Box<dyn Ints>>,
-    num_written: u64,
-}
-
-impl SmallLongs {
-    const BITS: u32 = 31;
-    const MASK: i64 = (1 << Self::BITS) - 1;
-    const SLABS: usize = 10;
-
-    /// Creates a new store, calling `supplier(i)` to create each of the underlying int arrays.
-    pub fn new(mut supplier: impl FnMut(usize) -> anyhow::Result<Box<dyn Ints>>) -> anyhow::Result<SmallLongs> {
-        let ints = (0..Self::SLABS).map(&mut supplier).collect::<anyhow::Result<Vec<_>>>()?;
-        Ok(SmallLongs { ints, num_written: 0 })
-    }
-}
-
-impl AppendStore for SmallLongs {
-    fn size(&self) -> u64 {
-        self.num_written
-    }
-
-    fn estimate_memory_usage_bytes(&self) -> u64 {
-        self.ints.iter().map(|i| i.estimate_memory_usage_bytes()).sum()
-    }
-
-    fn disk_usage_bytes(&self) -> u64 {
-        self.ints.iter().map(|i| i.disk_usage_bytes()).sum()
-    }
-}
-
-impl Longs for SmallLongs {
-    fn append_long(&mut self, value: i64) -> anyhow::Result<()> {
-        let block = (value as u64 >> Self::BITS) as usize;
-        let offset = (value & Self::MASK) as i32;
-        let Some(slab) = self.ints.get_mut(block) else {
-            anyhow::bail!("value {value} too large for SmallLongs");
-        };
-        slab.append_int(offset)?;
-        self.num_written += 1;
-        Ok(())
-    }
-
-    fn get_long(&self, index: u64) -> i64 {
-        check_index_in_bounds(index, self.size());
-        let mut index = index;
-        for (i, slab) in self.ints.iter().enumerate() {
-            let size = slab.size();
-            if index < size {
-                return slab.get_int(index) as i64 + ((i as i64) << Self::BITS);
-            }
-            index -= size;
-        }
-        panic!("index out of bounds: index: {index} size: {}", self.size());
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,21 +86,6 @@ mod tests {
         vec![
             ("ram", Box::new(AppendStoreRam::<i64>::with_segment_size(SEGMENT).unwrap()) as Box<dyn Longs>),
             ("mmap", Box::new(AppendStoreMmap::<i64>::new(&dir.join("longs"), true).unwrap())),
-            (
-                "mmap-small",
-                Box::new(
-                    SmallLongs::new(|i| {
-                        Ok(Box::new(AppendStoreMmap::<i32>::new(&dir.join(format!("smalllongs{i}")), true)?) as _)
-                    })
-                    .unwrap(),
-                ),
-            ),
-            (
-                "ram-small",
-                Box::new(
-                    SmallLongs::new(|_| Ok(Box::new(AppendStoreRam::<i32>::with_segment_size(SEGMENT)?) as _)).unwrap(),
-                ),
-            ),
         ]
     }
 

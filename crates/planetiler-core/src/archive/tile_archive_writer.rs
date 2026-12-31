@@ -310,7 +310,10 @@ struct EncoderState {
 
 impl<'a> ArchiveWriter<'a> {
     fn new(archive: &'a dyn WriteableTileArchive, config: &'a PlanetilerConfig, stats: &'a StatsRef) -> Self {
-        let tile_weights = TileWeights::read_from_file(&config.tile_weights);
+        let extents = config.bounds.clone().tile_extents();
+        let tile_weights = TileWeights::read_from_file_keeping(&config.tile_weights, |tile| {
+            tile.z <= config.maxzoom && extents.test(&tile)
+        });
         let tiles_by_zoom: Arc<Vec<Counter>> = Arc::new((0..=config.maxzoom).map(|_| Counter::new()).collect());
         let by_zoom = tiles_by_zoom.clone();
         let (minzoom, maxzoom) = (config.minzoom, config.maxzoom);
@@ -468,7 +471,7 @@ impl<'a> ArchiveWriter<'a> {
         for tile_features in tiles {
             self.features_processed.inc_by(tile_features.num_features_processed() as i64);
             let coord = tile_features.tile_coord();
-            let bytes = if tile_features.has_same_contents(last) {
+            let bytes = if tile_features.produces_same_output_as(last) {
                 self.memoized_tiles.inc();
                 state.last_result.map(|i| result[i].tile_data.clone())
             } else {

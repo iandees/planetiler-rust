@@ -1,4 +1,4 @@
-//! Port of the pure-Java FSST encoder used by MLT 0.0.10 (`FsstJava` -> `SymbolTableBuilder`, itself a port of
+//! Port of the pure-Java FSST encoder used by MLT 0.0.13 (`FsstJava` -> `SymbolTableBuilder`, itself a port of
 //! [cwida/fsst](https://github.com/cwida/fsst), MIT license).
 //!
 //! The symbol table that Java builds depends on the iteration order of a `java.util.HashMap<Symbol, Long>` (which
@@ -411,10 +411,8 @@ struct Scratch {
     best_count1: Counts1,
     /// Pair counts (`count2`), indexed by `code1 << 9 | code2`; all zero between uses.
     count2: Vec<i32>,
-    /// One bit per `count2` entry that was incremented.
-    count2_touched: Vec<u64>,
-    /// One bit per `count2` row (`code1`) that was incremented.
-    count2_rows: [u64; MAX_CODES / 64],
+    /// The non-zero `count2` entries in the order they were first incremented (`pairsInUse`).
+    pairs_in_use: Vec<u32>,
     /// Zeroed buffers for [`SymbolTableBuilder`]s.
     pool: Vec<TableBuffers>,
     candidates: Candidates,
@@ -429,8 +427,7 @@ impl Scratch {
             count1: Counts1::new(),
             best_count1: Counts1::new(),
             count2: vec![0; MAX_CODES * MAX_CODES],
-            count2_touched: vec![0; MAX_CODES * MAX_CODES / 64],
-            count2_rows: [0; MAX_CODES / 64],
+            pairs_in_use: Vec::new(),
             pool: Vec::new(),
             candidates: Candidates::new(),
             queue: JavaPriorityQueue { heap: Vec::new() },
@@ -640,7 +637,7 @@ impl SymbolTableBuilder {
         if text.is_empty() {
             return 0;
         }
-        let Scratch { count1, count2, count2_touched, count2_rows, .. } = scratch;
+        let Scratch { count1, count2, pairs_in_use, .. } = scratch;
         let symbols = &self.buffers.symbols;
         let mut weight: i64 = 0;
         for (range_start, end) in self.ranges(text.len()) {
@@ -665,17 +662,19 @@ impl SymbolTableBuilder {
                 cur += symbol2.len();
                 weight += if code2 < 256 { 2 } else { 1 };
                 if second_pass {
-                    count2_rows[code1 >> 6] |= 1 << (code1 & 63);
+                    let mut count2_inc = |code2: usize| {
+                        let pair = (code1 << 9) | code2;
+                        if count2[pair] == 0 {
+                            pairs_in_use.push(pair as u32);
+                        }
+                        count2[pair] += 1;
+                    };
                     // consider the symbol that is the concatenation of the two last symbols
-                    let idx = (code1 << 9) | code2;
-                    count2[idx] += 1;
-                    count2_touched[idx >> 6] |= 1 << (idx & 63);
+                    count2_inc(code2);
                     // as an alternative, consider just extending with the next byte..
                     if symbol2.len() > 1 {
                         // ..but do not count single byte extensions doubly
-                        let idx = (code1 << 9) | text[start] as usize;
-                        count2[idx] += 1;
-                        count2_touched[idx >> 6] |= 1 << (idx & 63);
+                        count2_inc(text[start] as usize);
                     }
                 }
                 code1 = code2;
@@ -710,9 +709,6 @@ impl SymbolTableBuilder {
         let max = 256 + self.n_symbols;
         {
             let count1 = if best_counts { &scratch.best_count1 } else { &scratch.count1 };
-            let count2 = &scratch.count2;
-            let touched = &scratch.count2_touched;
-            let count2_rows = &scratch.count2_rows;
             // only non-zero counts matter, visited in code order
             count1.for_each(|pos1, cnt1| {
                 if cnt1 <= 0 || pos1 >= max {
@@ -723,47 +719,22 @@ impl SymbolTableBuilder {
                 // [de]compression speed
                 let multiplier: i64 = if s1.len() == 1 { 8 } else { 1 };
                 add_or_inc(&mut cands, s1, multiplier * cnt1 as i64, if last_pass && !sampled { 1 } else { min_count });
-                // don't need pair-wise counts for last pass to just encode the data
-                if last_pass || s1.len() == MAX_SYMBOL_LENGTH {
-                    return;
-                }
-                // pair counts that were never incremented are 0 (< min_count), so only visit touched ones, in order
-                if count2_rows[pos1 >> 6] & (1 << (pos1 & 63)) == 0 {
-                    return;
-                }
-                let row = pos1 << 9;
-                for word_index in 0..max.div_ceil(64) {
-                    let mut word = touched[(row >> 6) + word_index];
-                    while word != 0 {
-                        let pos2 = word_index * 64 + word.trailing_zeros() as usize;
-                        word &= word - 1;
-                        let cnt2 = count2[row | pos2];
-                        if cnt2 < min_count as i32 {
-                            continue;
-                        }
-                        add_or_inc(&mut cands, Symbol::concat(&s1, &symbols[pos2]), cnt2 as i64, min_count);
-                    }
-                }
             });
         }
+        // don't need pair-wise counts for last pass to just encode the data; the pairs are visited (and their
+        // counts cleared) in the order they first occurred
         if !last_pass {
-            let Scratch { count2, count2_touched, count2_rows, .. } = scratch;
-            for (rows_index, rows) in count2_rows.iter_mut().enumerate() {
-                let mut r = *rows;
-                while r != 0 {
-                    let row = rows_index * 64 + r.trailing_zeros() as usize;
-                    r &= r - 1;
-                    for word_index in row * (MAX_CODES / 64)..(row + 1) * (MAX_CODES / 64) {
-                        let mut w = count2_touched[word_index];
-                        while w != 0 {
-                            count2[word_index * 64 + w.trailing_zeros() as usize] = 0;
-                            w &= w - 1;
-                        }
-                        count2_touched[word_index] = 0;
-                    }
+            let Scratch { count2, pairs_in_use, .. } = scratch;
+            for &pair in pairs_in_use.iter() {
+                let pair = pair as usize;
+                let cnt2 = std::mem::take(&mut count2[pair]);
+                let s1 = symbols[pair >> 9];
+                if s1.len() == MAX_SYMBOL_LENGTH || cnt2 < min_count as i32 {
+                    continue;
                 }
-                *rows = 0;
+                add_or_inc(&mut cands, Symbol::concat(&s1, &symbols[pair & 511]), cnt2 as i64, min_count);
             }
+            pairs_in_use.clear();
         }
 
         let mut order = std::mem::take(&mut scratch.order);

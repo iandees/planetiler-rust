@@ -2302,21 +2302,27 @@ fn find_shapefiles_matching_urls(
     glob_pattern: &str,
     arg_prefix: &str,
 ) -> anyhow::Result<Vec<PathBuf>> {
-    let mut by_name: HashMap<String, PathBuf> = HashMap::new();
+    let mut needed: Vec<String> = vec![];
+    for url in urls {
+        let last = url.rsplit('/').next().unwrap_or(url);
+        let file_name = last.strip_suffix(".zip").unwrap_or(last);
+        let file_name = if file_name.ends_with(".shp") { file_name.to_string() } else { format!("{file_name}.shp") };
+        if !needed.contains(&file_name) {
+            needed.push(file_name);
+        }
+    }
+    let mut found: HashMap<String, PathBuf> = HashMap::new();
     for shapefile in find_shapefiles(file, glob_pattern)? {
         let file_name = shapefile.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        if by_name.insert(file_name.clone(), shapefile).is_some() {
+        if needed.contains(&file_name) && found.insert(file_name.clone(), shapefile).is_some() {
             bail!("{} contains more than one {file_name}", file.display());
         }
     }
     let mut result = vec![];
     let mut missing = vec![];
-    for url in urls {
-        let last = url.rsplit('/').next().unwrap_or(url);
-        let file_name = last.strip_suffix(".zip").unwrap_or(last);
-        let file_name = if file_name.ends_with(".shp") { file_name.to_string() } else { format!("{file_name}.shp") };
-        match by_name.get(&file_name) {
-            Some(shapefile) => result.push(shapefile.clone()),
+    for file_name in needed {
+        match found.remove(&file_name) {
+            Some(shapefile) => result.push(shapefile),
             None => missing.push(file_name),
         }
     }

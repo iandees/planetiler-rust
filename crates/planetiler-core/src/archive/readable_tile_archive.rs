@@ -7,6 +7,7 @@
 use crate::archive::tile::Tile;
 use crate::archive::tile_archive_metadata::TileArchiveMetadata;
 use crate::geo::tile_coord::TileCoord;
+use crate::pmtiles::readable_pmtiles::ReadablePmtiles;
 
 /// Iterator over items read from an archive that may fail.
 pub type ArchiveIter<'a, T> = Box<dyn Iterator<Item = anyhow::Result<T>> + 'a>;
@@ -37,4 +38,9 @@ pub trait ReadableTileArchive: Send + Sync {
 
     /// Returns the metadata stored in this archive, or `None` if there is none.
     fn metadata(&self) -> anyhow::Result<Option<TileArchiveMetadata>>;
+
+    /// Returns this archive as a PMTiles archive, if it is one, to look at how its tiles are stored.
+    fn as_pmtiles(&self) -> Option<&ReadablePmtiles> {
+        None
+    }
 }

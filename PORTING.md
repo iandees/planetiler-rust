@@ -31,7 +31,8 @@ in every stage. Details, methodology and component benchmarks: [bench/RESULTS.md
   as maps, geometries normalized); it also reads MLT archives.
 - Each simple source file is opened once (Java opens it twice: once to count features, once to read), and large zip
   entries are inflated in parallel.
-- Gzip-compressed tiles use libdeflate, so compressed bytes differ from Java's (decoded tiles are the same).
+- Gzip-compressed tiles use libdeflate at level 6, as Java does since upstream #1779 (decoded tiles are the same;
+  compressed bytes can differ between libdeflate versions).
 - `mimalloc` is the default global allocator (`--no-default-features` for the system allocator).
 
 ## Layout
@@ -45,7 +46,7 @@ in every stage. Details, methodology and component benchmarks: [bench/RESULTS.md
 | `planetiler-benchmarks`   | `crates/planetiler-benchmarks`     |
 | `planetiler-dist`         | `crates/planetiler` (CLI binary)   |
 
-The third-party Java MLT library Planetiler depends on (`org.maplibre:mlt:0.0.10`) is ported into
+The third-party Java MLT library Planetiler depends on (`org.maplibre:mlt:0.0.13`) is ported into
 `planetiler-core/src/mlt/` (see "MLT output notes").
 
 Inside `planetiler-core`, every Java file `com/onthegomap/planetiler/<pkg>/<Name>.java` maps to
@@ -86,7 +87,7 @@ One row per area. The notes after the table describe each area's Rust API and it
 |------|--------|
 | Foundation types (`value`, `geo::{envelope, geometry_type, geometry_exception, tile_coord, tile_extents}`, `util::hilbert`, `stats` trait, `config` struct) | done |
 | `vector_tile` (VectorTile, VectorGeometry, VectorGeometryMerger, Feature, encode/decode, `toMltInput` / MLT encoding), `util::{tile_size_stats (incl. `computeMltTileStats`), layer_attr_stats, tileset_summary_statistics}` | done |
-| `mlt`: port of the Java MLT library `org.maplibre:mlt:0.0.10` (MltConverter, Integer/String/Property/Geometry encoders, stream metadata, JavaFastPFOR 0.3.10 FastPFOR+VariableByte, the Java FSST encoder, earcut4j 3.0.0) + a decoder for its output; `TileFormat::Mlt` end-to-end with all `mlt_*` options | done (byte-identical to Java; see "MLT output notes") |
+| `mlt`: port of the Java MLT library `org.maplibre:mlt:0.0.13` (MltConverter, Integer/String/Property/Geometry encoders, stream metadata, JavaFastPFOR 0.3.16 FastPFOR+VariableByte, the Java FSST encoder, earcut4j 3.0.0) + a decoder for its output; `TileFormat::Mlt` end-to-end with all `mlt_*` options | done (byte-identical to Java; see "MLT output notes") |
 | `reader::{structs, with_tags, with_geometry_type, json_conversion}` (dotted keys via `WithTags::get_tag_nested`; `get_tag` stays a direct lookup) | done (helpers use `util::parse`/`util::imposm3_parsers`; Struct has no Instant/LocalDate/UUID variants; like Java it caches the parsed JSON of string values) |
 | `reader::osm::{pbf_decoder, pbf_field_decoder, osm_element, osm_header, osm_input_file, osm_block_source, poly_file_reader}` (raw/zlib/lz4/zstd, eager or mmap lazy reads; hand-written zero-copy protobuf decoder, zlib via libdeflate) | done |
 | `expression::{expression, multi_expression, data_type, simplifiable}` (input trait `ExpressionInput`) | done |
@@ -97,7 +98,7 @@ One row per area. The notes after the table describe each area's Rust API and it
 | `worker` (`Worker`, `WorkerPipeline`, `WorkQueue`, `WeightedHandoffQueue`, `Distributor`) | done (`processAndWrite` is `collection::feature_group::process_and_write`) |
 | `util` (format, ansi_colors, parse, imposm3_parsers, var_int, hashing, sort_key, merging_range_map, sliding_window, zoom_function, cache_by_zoom, bin_pack, common_string_encoder, byte_buffer_util, gzip, yaml, build_info, madvise, memory_estimator, file_utils, file_watcher, resource_usage, tile_weights, downloader, aws_osm, geofabrik, overture_stac, top_osm_tiles) | done |
 | benchmarks: `benchmark_var_int`, `benchmark_tile_coord` | done |
-| Archives (`archive::{tile, tile_encoding_result, readable_tile_archive, writeable_tile_archive, tile_archive_config, tile_archive_metadata(_de_ser), tile_archives}`, `mbtiles`, `pmtiles`, `files`, `stream`, `util::compare_archives`, `geo::tile_order`) | done (`TileArchiveMetadata::from_profile`; archive options are `config::arguments::Arguments`; `util::layer_attr_stats` re-exports the archive `FieldType`, and the two `VectorLayer` types stay separate on purpose (insertion-ordered vs sorted fields); `mbtiles::{verify, compare}` decode geometries like Java). Difference: `CompareArchives` (`planetiler compare`) skips byte-identical tiles and compares the others as normalized feature multisets per layer (layers paired by name; key `(geometry type, normalized geometry, tags[, id])`, ring start point / ring order / feature order / tag order ignored, `--ignore-ids`), reporting per-layer only-in-1 / only-in-2 feature counts by zoom with examples (see its module docs); it is the Java parity check, see `docs/switzerland-parity.md` |
+| Archives (`archive::{tile, tile_encoding_result, readable_tile_archive, writeable_tile_archive, tile_archive_config, tile_archive_metadata(_de_ser), tile_archives}`, `mbtiles`, `pmtiles`, `files`, `stream`, `util::compare_archives`, `geo::tile_order`, `check`) | done (`TileArchiveMetadata::from_profile`; archive options are `config::arguments::Arguments`; `util::layer_attr_stats` re-exports the archive `FieldType`, and the two `VectorLayer` types stay separate on purpose (insertion-ordered vs sorted fields); `mbtiles::{verify, compare}` decode geometries like Java). Difference: `CompareArchives` (`planetiler compare`) skips byte-identical tiles and compares the others as normalized feature multisets per layer (layers paired by name; key `(geometry type, normalized geometry, tags[, id])`, ring start point / ring order / feature order / tag order ignored, `--ignore-ids`), reporting per-layer only-in-1 / only-in-2 feature counts by zoom with examples (see its module docs); it is the Java parity check, see `docs/switzerland-parity.md` |
 | Benchmarks `benchmark_mbtiles_writer`, `benchmark_mbtiles_read`, `benchmark_pmtiles` (`crates/planetiler-benchmarks/src/bin`) | done |
 | `geo` (geo_utils, simplifiers, smoothers, line_splitter, geometry_pipeline/transformer, point/polygon index, unit, with_geometry, tile_order, simplify_method) + JTS ports (`is_valid`, `polygon_overlay` fix/precision-reduce/boolean ops, `interior_point`/centroid, `maximum_inscribed_circle`, `normalize`, `precision_model`, `wkt`, `crs`) + `util::loop_line_merger` + `geo::test_utils` | done (see notes below) |
 | `reader::osm::{osm_multipolygon, osm_way_splitter, osm_node_bounds_provider}` | done (`NodeLocationProvider` trait lives in `osm_multipolygon`, re-exported from `osm_reader`) |
@@ -399,7 +400,7 @@ group.prepare()?;                                  // &mut, sorts once
 let mut tiles = group.parallel_iterator(threads)?; // or group.iter()? / iter_prepared()
 let mut last: Option<TileFeatures> = None;
 for tile in &mut tiles {
-    if tile.has_same_contents(last.as_ref()) { /* reuse previous encoded bytes */ }
+    if tile.produces_same_output_as(last.as_ref()) { /* reuse previous encoded bytes */ }
     let vector_tile = tile.get_vector_tile_with_stats(layer_stats.as_ref()); // runs profile post-processing
     let bytes = vector_tile.encode();
     last = Some(tile);
@@ -407,6 +408,9 @@ for tile in &mut tiles {
 tiles.join()?;
 ```
 `TileFeatures` is `Send + 'static` (holds an `Arc` of shared state), so it can be handed to encoder threads.
+
+Upstream #1755 (store a repeated value once) is not ported: it changes `StagedFeatures` from upstream #1754, and this
+port writes features straight to `ExternalMergeSort` chunk files without that staging buffer.
 
 ### Simple readers (shapefile, geopackage, natural earth, geojson, parquet) notes
 
@@ -475,10 +479,15 @@ tiles.join()?;
   `file_utils::walk_path_with_pattern`) or a zip containing one shapefile; zip entries are streamed (not extracted)
   through `util::zip_entry_reader` (see below).
   One thread reads records, `available_parallelism` threads decode + reproject, output stays in file order; IDs
-  start at 1 and skip null shapes like Java. Geometries match GeoTools: points, `MultiPoint`, `MultiLineString`,
-  `MultiPolygon` (CW shells, CCW holes assigned to the smallest containing shell). DBF dates become `YYYY-MM-DD`
-  strings; blank numerics are null; charset from `.cpg` (UTF-8, otherwise ISO-8859-1). Bounds filter uses the
-  record bbox in the source CRS. `.prj` files are parsed by `geo::crs` (ESRI, GDAL/OGC WKT1 and WKT2).
+  start at 1 and skip null shapes like Java. Geometries match upstream's `ShpGeometryReader` (Z and M values are
+  dropped): points, `MultiPoint`, `MultiLineString`,
+  `MultiPolygon` (CW shells, CCW holes assigned to the smallest containing shell). Attributes follow upstream's
+  `DbfReader` (upstream #1690), except that dates become `YYYY-MM-DD` strings and `@`/`T` timestamps ISO 8601
+  strings instead of `java.util.Date`. The charset is `ShapefileOptions::charset`, or else the `.cpg` file's (a name
+  or code page number, see `reader::dbf_charset`), or else ISO-8859-1. A file that ends inside a record stops with a
+  warning. Geometries that can't be decoded or reprojected are skipped with a warning; upstream decodes them lazily
+  on the processing threads (#1681), which the decode threads already cover. Bounds filter uses the record bbox in
+  the source CRS. `.prj` files are parsed by `geo::crs` (ESRI, GDAL/OGC WKT1 and WKT2).
 - `GeoPackageReader::new(projection, source, path, tmp_dir, keep_unzipped, Option<&Bounds>)`: rusqlite +
   GeoPackageBinary header parsing (`parse_geometry_header`) + WKB. SRS from `gpkg_spatial_ref_sys` WKT (falls back
   to `organization`/`organization_coordsys_id` EPSG codes), input forced longitude-first like Java. R-tree
@@ -584,13 +593,9 @@ reader.close();                            // drops node locations / relation in
 `OsmReader::estimate_node_location_usage[_str]`, `estimate_multipolygon_geometry_usage[_str]` (return
 `ResourceUsage`), `osm_reader::{can_be_line, can_be_polygon}`.
 
-- Pass 1: with a parallel-write node map (`array`) each of `threads<8 ? threads : threads-1` workers decodes and
-  processes its own blocks. With a sequential map (`sparsearray`, `sortedtable`; the default) `threads-2` parse
-  threads decode blocks, **call `preprocess_osm_node` and encode node locations in parallel** (Java does both on the
-  single writer thread; ordering vs. ways is preserved because the writer consumes blocks in order) and hand
-  `(id, location)` pairs plus the remaining elements over a per-block channel to the single writer thread. Up to
-  `8 * parse threads` parsed blocks can wait for the writer (a slow block at the head no longer stalls the reader),
-  and mmap append stores write through a background I/O thread (`util::async_file_writer`).
+- Pass 1: each of `threads<8 ? threads : threads-1` workers decodes and processes its own blocks, writing node
+  locations in parallel (upstream #1763: every node map takes parallel writes, so the separate parse-thread /
+  single-writer pipeline that sequential maps needed is gone).
   Profile panics in `preprocess_*`/`process_feature`/`finish` are caught and logged like Java exceptions.
 - Relation info (`HashMap<i64, Arc<dyn OsmRelationInfo>>`, last info per relation wins like Java), way->relation and
   relation->parent memberships (sorted `Vec<(i64, i64)>`, role id in the top 16 bits) and the roaring set of
@@ -619,6 +624,23 @@ reader.close();                            // drops node locations / relation in
   --profile=null|emit` and `java -cp planetiler-dist-*-with-deps.jar bench/java/BenchmarkOsmReader.java
   --osm_path=... --profile=null|emit` (same profiles, same storage defaults, print `RESULT pass1/pass2` wall/CPU).
 
+Node maps (`collection::long_long_map`; upstream #1763, #1765, #1766, #1767, #1769):
+
+- `compact` (default, `compact_long_long_map`, `compact_block`, `page_store`) replaces `sparsearray` and `sortedtable`,
+  which now map to it with a warning. The on-disk/in-memory block format is Java's.
+- Java's `Writer.newBlock()`/`BlockWriter` is `LongLongMapWriter::finish_block`. `finish()` reports the errors of the
+  final flush (Java `close()` throwing).
+- Java's `newReader()` is `get_cached(key, &mut ReadCache)`, so a cache doesn't borrow its map: `NodeLocations` keeps
+  one behind an uncontended lock and falls back to the uncached `get` if another thread holds it. Each cache has up to
+  4096 decoded blocks (2 MB); Java's extra cap of 1/256 of the heap has no Rust equivalent.
+- The memory-mapped `array` map keeps writing through shared mappings of a sparse file, so #1766's windowed positional
+  writes were not ported. Its `MADV_WILLNEED` prefetch of way nodes in pass 2 was.
+- `ram` array segments are zeroed allocations, so only the pages that get written use memory. `direct` is one anonymous
+  `memmap2` mapping in huge pages on Linux (#1769) and the same as `ram` elsewhere; Java's `ByteBuffer`-to-`long[]`
+  change and `-XX:MaxDirectMemorySize` accounting are JVM-only.
+- #1767 (`TileSlices`) needed no change: `render::tiled_geometry` already slices into vectors indexed by tile x/y.
+  #1757 (FFM) is JVM-only.
+
 ### Archive writer notes (TileArchiveWriter)
 
 How the `Planetiler` orchestrator runs the archive stage (Java `TileArchiveWriter.writeOutput`):
@@ -645,8 +667,7 @@ the encoder to the writer through a one-shot channel (Java's `CompletableFuture`
 order. Any failure aborts every queue; `UNKNOWN` compression returns an error up front. MVT encoding uses
 `VectorTile::encode_with_layer_stats` (same stats as `tile_size_stats::compute_tile_stats` without building prost
 structs), `--tile-format=mlt` uses `VectorTile::encode_mlt_with_layer_stats` (see "MLT output notes"), and tiles are
-compressed with `util::gzip::gzip` (thread-local libdeflate, level 6; bytes differ from Java's zlib but sizes are
-within ~0.5%). `TileWeights` implements `TileWeightSource`.
+compressed with `util::gzip::gzip` (thread-local libdeflate, level 6, like upstream since #1779). `TileWeights` implements `TileWeightSource`.
 
 **Testing harness** (`planetiler_core::testing`, not cfg-gated): `run_with_reader_features(&[("threads", "1")],
 vec![SimpleFeature..], |source, features| { .. })` (and `_and_post_process`, `_profile`, generic `run(args, |ctx|
@@ -661,11 +682,11 @@ closures. For OSM tests, a runner can drive the OSM reader into `ctx.feature_gro
 `SchemaSpecification::load(path)` / `load_str`, `java_profile_validator::ProfileValidator` (CLI + `--watch`).
 ### MLT output notes (`mlt`, `--tile-format=mlt`)
 
-**Decision: port the Java encoder (`org.maplibre:mlt` 0.0.10) instead of using the `mlt-core` crate.** The official
+**Decision: port the Java encoder (`org.maplibre:mlt` 0.0.13) instead of using the `mlt-core` crate.** The official
 Rust crate `mlt-core` 0.21.0 (same repo, MIT OR Apache-2.0) was evaluated first. It can encode: FSST (the `fsst-rs`
 crate), FastPFOR (the `fastpfor` crate), shared dictionaries, earcut tessellation, Morton/Hilbert/ID sorting, and
-property type inference. Its tag `0x01` format is still compatible with Java 0.0.10: it decodes everything this
-port (and Java) writes, see below. But it is a different encoder, so it cannot produce the tiles Java Planetiler
+property type inference. Its tag `0x01` format is compatible with Java's: it decoded everything the
+0.0.10 port wrote, see below. But it is a different encoder, so it cannot produce the tiles Java Planetiler
 produces:
 
 - It is a cost-based optimizer. The encoding of each stream is chosen by its own heuristics and options are "allow"
@@ -683,21 +704,21 @@ produces:
   `union-find`) for a format the port can produce byte-for-byte from about 3k lines of ported code.
 
 The port mirrors the rest of the project, where Java output parity is the acceptance test. Exact byte sizes
-(`TileSizeStatsTest`'s 85/41/25 and 95/50 layer bytes) and the Java tests port directly. mlt-core is used only as an
+(`TileSizeStatsTest`'s 73/30/25 and 95/51 layer bytes) and the Java tests port directly. mlt-core is used only as an
 independent decoder to check the output (`bench/mlt-core-check`, kept out of the workspace so it adds no
 dependencies). A hybrid (port the planetiler-side logic, encode with mlt-core) was rejected for the same
 byte-parity reasons.
 
-**What is ported** (`crates/planetiler-core/src/mlt/`, from maplibre-tile-spec tag `java-v0.0.10`): `MltConverter`
+**What is ported** (`crates/planetiler-core/src/mlt/`, from the `org.maplibre:mlt` 0.0.13 sources): `MltConverter`
 (`create_tileset_metadata`, `convert_mvt`), `ConversionConfig` / `FeatureTableOptimizations` / `ColumnMapping`
 (explicit names or literal prefix + delimiter; the mapping config applies to all layers like Planetiler's
 `MATCH_ALL`), `IntegerEncoder` (`AUTO` only), `StringEncoder`, `PropertyEncoder`, `GeometryEncoder` (plain /
 dictionary / Morton vertex buffers, pre-tessellation with and without outlines), `Hilbert` / `ZOrderCurve`,
 `StreamMetadata` (+ RLE / Morton), `MltTypeMap.Tag0x01`, embedded layer metadata, byte / boolean RLE. The
-third-party codecs are ported too: `fastpfor` is JavaFastPFOR 0.3.10 `Composition(FastPFOR, VariableByte)` (block 256,
+third-party codecs are ported too: `fastpfor` is JavaFastPFOR 0.3.16 `Composition(FastPFOR, VariableByte)` (block 256,
 words big-endian), `fsst` is the pure-Java `SymbolTableBuilder` (MLT uses it unless the JNI library is loaded), and
-`earcut` is earcut4j 3.0.0. Java quirks are kept on purpose because they change the bytes: the Hilbert "dictionary" is
-never deduplicated (the `last` variable is never updated), FSST symbol hashes include truncated bytes, and the FSST
+`earcut` is earcut4j 3.0.0. Java behaviors are kept on purpose because they change the bytes: the Morton "dictionary" is not
+deduplicated (the Hilbert one is), FSST symbol hashes include truncated bytes, and the FSST
 candidate order follows `java.util.HashMap` iteration and `PriorityQueue` heap order. `fsst` reproduces both (the map's
 order is derived from its final table size: by bin, newest key first; see `fsst::Candidates`); bins that
 Java would convert to trees (8+ colliding keys in a 64+ bucket table) are counted in `fsst::TREEIFIED_BINS` but
@@ -706,6 +727,14 @@ branch (`findStringColumns`, `COERCE`, per-layer optimizations, Morton on, `ALL`
 `VectorTile::{to_mlt_input, encode_mlt, encode_mlt_with_layer_stats}` are `toMltInput` + encode +
 `TileSizeStats.computeMltTileStats`. Archive metadata `format` is `application/vnd.maplibre-tile`, and PMTiles tile
 type 6 (both already ported).
+
+**Encoding rules of 0.0.13** (upstream #1722). Scalar columns that every feature has are not nullable; property
+columns are ordered by name, struct ones last. Polygon rings are rewound (exterior area non-negative, holes
+non-positive) and features with empty geometries are skipped. A vertex dictionary is only tried when vertices repeat at
+least twice on average and coordinates fit the 16-bit curves, and has to be strictly smaller (with stream headers)
+than the other two candidates. With FastPFOR, each int stream and vertex buffer uses varints if they are smaller. FSST
+is only tried for a single string column from 2048 dictionary-encoded bytes. IDs above `u32::MAX` (read as unsigned,
+so negative ones too) make a 64-bit ID column.
 
 **Decoder.** `mlt::decoder` decodes what the encoder writes (like `MltDecoder.decodeMlTile`). It is used by the test
 harness (`testing::get_tile_map_with_format`, MLT geometries scaled by 256 / extent like Java `TestUtils`),
@@ -728,16 +757,19 @@ returns an error). List / map / bytes attribute values become strings, as MVT do
   MLT cases with Java's exact byte counts plus the `fastpfor.mlt` fixture Java wrote, and `PlanetilerTests`
   (`testSinglePoint` MLT variants, `testAttributeTypeCoercion`, `testPlanetilerRunner` with `--tile-format=mlt`, all
   `mlt_*` options, pmtiles and files outputs).
-- Byte identity with Java. `bench/java/MltReference.java encode` runs Java's exact `TileArchiveWriter` MLT code on
-  every tile of an MVT mbtiles, and `mlt_reference encode` (planetiler-benchmarks) does the same in Rust.
-  `mlt_reference compare` diffs the two (`mlt_reference bench <mbtiles> <step> [options]` times only the encoding). On the Java OpenMapTiles outputs for Monaco (23 tiles, 5,357 features) and
+- Byte identity with Java. `mlt_reference dump` (planetiler-benchmarks) writes the encoder input of every tile of an
+  MVT mbtiles, `bench/java/MltReference.java encode` encodes it configured like Java's `JavaMltTileEncoder`, and
+  `mlt_reference encode` does the same in Rust. `mlt_reference compare` diffs the two (`mlt_reference bench <mbtiles>
+  <step> [options]` times only the encoding). With 0.0.13 every tile is byte-identical for the variants listed below on
+  tiles built from test resources (Monaco OpenMapTiles, Boston and Jakarta buildings, a lake merge) and random tiles (all geometry types, ID shapes and column
+  types). With 0.0.10, on the Java OpenMapTiles outputs for Monaco (23 tiles, 5,357 features) and
   Switzerland (23,922 tiles, 5.6M features), every tile is **byte-identical** for: default, `exclude_ids`,
   `fastpfor`, `fsst`, `fsst`+`fastpfor` (`mlt_advanced`), `shared_dict`, `reorder_features`, `tessellate`,
   `tessellate`+`outline`, `fsst`+`fastpfor`+`shared_dict`, and everything at once. `mlt_reference encode` also
   checks that decoding each tile gives back the MVT features. Uncompressed Switzerland totals (same on both sides):
   default 457.7 MB, `exclude_ids` 436.5 MB, `fastpfor` 453.3 MB, `fsst` 444.4 MB, `mlt_advanced` 440.4 MB,
   `shared_dict` 379.2 MB, `fsst`+`fastpfor`+`shared_dict` 370.0 MB, `tessellate`+`outline` 639.8 MB.
-- End to end, Monaco with Java `planetiler-dist` vs Rust `planetiler`, `--tile_format=mlt` and also
+- End to end (with 0.0.10), Monaco with Java `planetiler-dist` vs Rust `planetiler`, `--tile_format=mlt` and also
   `--mlt_advanced=true`: `planetiler compare` finds equivalent normalized content in all 23 tiles. 3 of 23 are
   byte-identical (uncompressed). The other 20 differ only because the two pipelines' *MVT-level* tiles already
   differ in ways `compare` normalizes away (ring start points, tag order; MVT bytes differ in all 23 tiles).
@@ -810,6 +842,16 @@ feature constructors, `to_map`/`assert_submap` copies of the core test helpers, 
 can add wikidata translations after building `Translations`). Per-layer tests live in each layer file.
 `tests/open_map_tiles_test.rs` ports `OpenMapTilesTest` (Monaco end-to-end, all counts match Java), with the
 upstream Parquet and Natural Earth shapefile test resources.
+
+### Archive checker notes (`check`, upstream #1776)
+
+`planetiler check <archive>` (alias `validate`) is `check::main`; `check::check_archive` checks any
+`ReadableTileArchive`, and `testing::assert_passes_archive_check` runs it on test outputs. PMTiles-only checks need
+the directory entries, reached through `ReadableTileArchive::as_pmtiles`. Differences from Java: invalid polygons are
+reported with `geo::is_valid::polygon_error` (JTS wording; the location can differ slightly from JTS's), an MLT decoder
+panic counts as a tile that does not decode, and tiles are read on the calling thread, which also logs progress,
+instead of in a `WorkerPipeline`. Upstream's `ZigZag` class is not ported: `vector_tile::zig_zag_{encode,decode}`
+serve the same purpose.
 
 ### Planetiler orchestrator notes (`planetiler::Planetiler`, CLI, examples)
 

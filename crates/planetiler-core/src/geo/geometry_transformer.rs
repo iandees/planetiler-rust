@@ -19,6 +19,12 @@ pub trait GeometryTransformer {
         false
     }
 
+    /// When true, a polygon that does not transform into a polygon (because a ring collapsed) becomes an empty
+    /// polygon instead of the JTS default of a line string or collection of its rings.
+    fn collapsed_polygons_are_empty(&self) -> bool {
+        false
+    }
+
     /// Transform `geom`. Returns an empty geometry collection when the result is JTS `null`.
     fn transform(&mut self, geom: &Geometry<f64>) -> Geometry<f64>
     where
@@ -171,6 +177,8 @@ fn transform_polygon<T: GeometryTransformer + ?Sized>(t: &mut T, poly: &Polygon<
             })
             .collect();
         Some(Geometry::Polygon(Polygon::new(shell, holes)))
+    } else if t.collapsed_polygons_are_empty() {
+        Some(Geometry::Polygon(empty_polygon()))
     } else {
         let mut geoms = Vec::new();
         let mut kinds = Vec::new();
