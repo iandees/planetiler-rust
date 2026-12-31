@@ -409,13 +409,13 @@ impl ProgressLoggers {
         result
     }
 
-    /// Logs at a fixed `log_interval` until `done` completes, then logs one last time. Returns the error if `done`
-    /// failed.
+    /// Logs at a fixed `log_interval` until `done` completes, then logs one last time at debug level. Returns the error
+    /// if `done` failed.
     pub fn await_and_log(&self, done: &Done, log_interval: Duration) -> anyhow::Result<()> {
         loop {
             match done.wait_timeout(log_interval) {
                 Some(result) => {
-                    self.log();
+                    tracing::debug!("{}", self.get_log());
                     return result;
                 }
                 None => self.log(),

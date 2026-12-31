@@ -392,7 +392,7 @@ impl ParquetReader {
         profile: &Arc<dyn Profile>,
     ) -> Result<()> {
         if !profile.cares_about_source(&self.source_name) {
-            info!("Skipping {} because the profile does not use it", self.source_name);
+            tracing::debug!("Skipping {} because the profile does not use it", self.source_name);
             return Ok(());
         }
         let (name, stats) = (self.source_name.clone(), self.stats.clone());
@@ -597,7 +597,7 @@ impl ParquetReader {
         let elapsed = start.elapsed().as_secs_f64().max(1e-9);
         let downloaded = if remote {
             format!(
-                ", downloaded {}B in {} requests",
+                ", downloaded {} in {} requests",
                 format::storage(range_files.iter().map(|f| f.bytes_fetched()).sum::<u64>() as i64, false),
                 format::integer(range_files.iter().map(|f| f.requests_made()).sum::<u64>() as i64)
             )

@@ -176,7 +176,7 @@ pub fn safe_copy(mut input: impl Read, dest_path: &Path) -> anyhow::Result<()> {
         total_size += n as u64;
         if total_size > ZIP_THRESHOLD_SIZE {
             bail!(
-                "The uncompressed data size {}B is too much for the application resource capacity",
+                "The uncompressed data size {} is too much for the application resource capacity",
                 format::storage(total_size, false)
             );
         }
@@ -227,7 +227,7 @@ pub fn unzip(input: impl Read + io::Seek, dest_dir: &Path) -> anyhow::Result<()>
         }
         if total_size_archive > ZIP_THRESHOLD_SIZE {
             bail!(
-                "The uncompressed data size {}B is too much for the application resource capacity",
+                "The uncompressed data size {} is too much for the application resource capacity",
                 format::storage(total_size_archive, false)
             );
         }

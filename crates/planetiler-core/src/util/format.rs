@@ -89,34 +89,35 @@ pub fn osm_debug_url(zoom: u32, lon: f64, lat: f64) -> String {
     )
 }
 
-/// Returns a number of bytes formatted like "123" "1.2k" "240M", etc.
+/// Returns a number of bytes formatted like "123B" "1.2kB" "240MB", etc. using powers of 1000, left-padded to 5
+/// characters if `pad` is true.
 pub fn storage(num: impl Number, pad: bool) -> String {
-    format_with_suffix(num, pad, &STORAGE_SUFFIXES)
+    format_with_suffix(num, pad, &STORAGE_SUFFIXES, "B")
 }
 
 /// Returns a number formatted like "123" "1.2k" "2.5B", etc.
 pub fn numeric(num: impl Number, pad: bool) -> String {
-    format_with_suffix(num, pad, &NUMERIC_SUFFIXES)
+    format_with_suffix(num, pad, &NUMERIC_SUFFIXES, "")
 }
 
-fn format_with_suffix(num: impl Number, pad: bool, suffixes: &[(i64, &str)]) -> String {
+fn format_with_suffix(num: impl Number, pad: bool, suffixes: &[(i64, &str)], unit: &str) -> String {
     let value = num.as_i64();
     let double_value = num.as_f64();
-    let width = if pad { 4 } else { 0 };
+    let width = if pad { 4 + unit.len() } else { 0 };
     if value < 0 {
         return pad_left("-", width);
     } else if double_value > 0.0 && double_value < 1.0 {
-        return pad_left("<1", width);
+        return pad_left(&format!("<1{unit}"), width);
     } else if value < 1000 {
-        return pad_left(&value.to_string(), width);
+        return pad_left(&format!("{value}{unit}"), width);
     }
     let (divide_by, suffix) = suffixes.iter().rev().find(|(k, _)| *k <= value).copied().unwrap_or(suffixes[0]);
     let truncated = value / (divide_by / 10);
     let has_decimal = truncated < 100 && truncated % 10 != 0;
     let result = if has_decimal {
-        format!("{}{suffix}", decimal(truncated as f64 / 10.0))
+        format!("{}{suffix}{unit}", decimal(truncated as f64 / 10.0))
     } else {
-        format!("{}{suffix}", truncated / 10)
+        format!("{}{suffix}{unit}", truncated / 10)
     };
     pad_left(&result, width)
 }
@@ -229,7 +230,15 @@ mod tests {
 
     #[test]
     fn format_storage() {
-        for (num, expected) in [(999.0, "999"), (1000.0, "1k"), (9999.0, "9.9k"), (5.5e9, "5.5G")] {
+        for (num, expected) in [
+            (0.0, "0B"),
+            (0.5, "<1B"),
+            (999.0, "999B"),
+            (1000.0, "1kB"),
+            (9999.0, "9.9kB"),
+            (5.5e9, "5.5GB"),
+            (-1.0, "-"),
+        ] {
             assert_eq!(expected, storage(num, false), "{num}");
         }
     }

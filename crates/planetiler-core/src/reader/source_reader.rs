@@ -158,7 +158,7 @@ impl SourceProgress {
         if let Some((done, total)) = download {
             let fraction = (total > 0).then_some(done as f64 / total as f64);
             result.push_str(&format!(
-                " download: [ {}B {} {}B/s ]",
+                " download: [ {} {} {}/s ]",
                 format::storage(done, true),
                 format::pad_left(&percent(fraction), 4),
                 format::storage(bytes_per_second, true)

@@ -31,7 +31,6 @@ fn output() -> &'static Output {
         let db_path = dir.path().join("output.mbtiles");
         let schema = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/samples/owg_simple.yml");
         configured_map_main::main(&[
-            "generate-custom".to_string(),
             // Use local data extracts instead of downloading
             format!("--schema={}", schema.display()),
             format!("--osm_path={}", core_resource("monaco-latest.osm.pbf").display()),

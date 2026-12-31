@@ -16,6 +16,7 @@ use crate::archive::tile_archive_config::Format;
 use crate::archive::tile_archive_metadata::TileArchiveMetadata;
 use crate::archive::tile_encoding_result::TileEncodingResult;
 use crate::archive::writeable_tile_archive::{TileWriter, WriteableTileArchive};
+use crate::config::arguments::Arguments;
 use crate::geo::tile_order::TileOrder;
 use crate::stream::stream_archive_config::StreamArchiveConfig;
 use crate::stream::stream_archive_utils::{self, base64_encode};
@@ -50,8 +51,8 @@ pub struct WriteableJsonStreamArchive {
 }
 
 impl WriteableJsonStreamArchive {
-    pub fn new_write_to_file(path: &Path, config: StreamArchiveConfig) -> anyhow::Result<WriteableJsonStreamArchive> {
-        let options = &config.more_options;
+    /// Returns whether to write only tiles, and the separator between values, as set by `options`.
+    pub(crate) fn read_options(options: &Arguments) -> (bool, String) {
         let write_tiles_only = options.get_boolean(OPTION_WRITE_TILES_ONLY, "write tiles, only", false);
         let root_value_separator = stream_archive_utils::get_escaped_string(
             options,
@@ -61,6 +62,11 @@ impl WriteableJsonStreamArchive {
             "'\\n'",
             &["\n", " "],
         );
+        (write_tiles_only, root_value_separator)
+    }
+
+    pub fn new_write_to_file(path: &Path, config: StreamArchiveConfig) -> anyhow::Result<WriteableJsonStreamArchive> {
+        let (write_tiles_only, root_value_separator) = Self::read_options(&config.more_options);
         Ok(WriteableJsonStreamArchive {
             base: StreamArchiveBase::new(path, config)?,
             write_tiles_only,

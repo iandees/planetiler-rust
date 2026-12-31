@@ -30,24 +30,21 @@ pub trait Stats: Send + Sync {
     /// file.
     fn print_summary(&self) {
         use crate::util::format;
-        let sep = "-".repeat(40);
-        tracing::info!("");
-        tracing::info!("{sep}");
-        tracing::info!("data errors:");
         let mut errors: Vec<(String, i64)> = self.data_errors().into_iter().collect();
         errors.sort_by_key(|e| std::cmp::Reverse(e.1));
-        for (code, count) in errors {
-            tracing::info!("\t{code}\t{}", format::integer(count));
+        if !errors.is_empty() {
+            tracing::debug!("data errors:");
+            for (code, count) in errors {
+                tracing::debug!("\t{code}\t{}", format::integer(count));
+            }
         }
-        tracing::info!("{sep}");
-        self.timers().print_summary();
-        tracing::info!("{sep}");
         for (name, file) in self.monitored_files() {
             let size = (file.size_provider)();
             if size > 0 {
-                tracing::info!("\t{name}\t{}B", format::storage(size, false));
+                tracing::debug!("{name} size: {}", format::storage(size, false));
             }
         }
+        self.timers().print_summary();
     }
 
     /// Start timing a named stage and log when it starts and finishes.

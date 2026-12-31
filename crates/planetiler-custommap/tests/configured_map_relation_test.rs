@@ -42,7 +42,6 @@ fn test_relations_in_monaco() {
     let schema = manifest.join("tests/resources/validSchema/in_relation.yml");
     let osm = manifest.join("../planetiler-core/tests/resources/monaco-latest.osm.pbf");
     configured_map_main::main(&[
-        "generate-custom".to_string(),
         format!("--schema={}", schema.display()),
         format!("--osm_path={}", osm.display()),
         format!("--tmp={}", dir.path().display()),

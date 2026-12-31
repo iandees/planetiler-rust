@@ -81,7 +81,7 @@ impl TileWeights {
             .and_then(|f| Self::read_from(GzDecoder::new(std::io::BufReader::new(f)), &tiles_to_keep));
         match from_file {
             Ok(result) if !result.is_empty() => return result,
-            _ => tracing::info!("Unable to load tile weights from {}, falling back to top 100k", path.display()),
+            _ => tracing::debug!("Unable to load tile weights from {}, falling back to top 100k", path.display()),
         }
         match Self::read_from(TOP_50K_OSM_TILES.as_bytes(), &tiles_to_keep) {
             Ok(result) => result,
