@@ -627,11 +627,8 @@ fn prepare_country(feature: &dyn SourceFeature) -> GeometryResult<Prepared> {
 
 impl Transportation {
     pub fn new(_translations: &Arc<Translations>, config: &Arc<PlanetilerConfig>, stats: &StatsRef) -> Transportation {
-        let z13_paths = config.arguments.get_boolean(
-            "transportation_z13_paths",
-            "transportation(_name) layer: show all paths on z13",
-            false,
-        );
+        let z13_paths =
+            config.arguments.get_boolean("transportation_z13_paths", "transportation: show all paths at z13", false);
         Transportation {
             config: config.clone(),
             stats: stats.clone(),
@@ -696,7 +693,7 @@ impl Transportation {
                 match self.great_britain.get() {
                     None => {
                         if !self.logged_no_gb.swap(true, AtomicOrdering::Relaxed) {
-                            tracing::warn!("No GB polygon for inferring route network types");
+                            tracing::debug!("No GB polygon for inferring route network types");
                         }
                     }
                     Some(gb) => {
@@ -730,7 +727,7 @@ impl Transportation {
                 match self.ireland.get() {
                     None => {
                         if !self.logged_no_ireland.swap(true, AtomicOrdering::Relaxed) {
-                            tracing::warn!("No IE polygon for inferring route network types");
+                            tracing::debug!("No IE polygon for inferring route network types");
                         }
                     }
                     Some(ie) => {

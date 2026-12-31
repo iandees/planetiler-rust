@@ -422,13 +422,14 @@ impl Profile for OpenMapTilesProfile {
     }
 
     fn estimate_output_bytes(&self, osm_file_size: u64) -> u64 {
-        // in late 2021, a 60gb OSM file generated a 100GB output file
-        osm_file_size * 100 / 60
+        // in late 2026, a 100GB planet OSM file generated an 86GB output file
+        osm_file_size
     }
 
     fn estimate_ram_required(&self, osm_file_size: u64) -> u64 {
-        // 20gb for a 67gb OSM file is safe, although less might be OK too
-        osm_file_size * 20 / 67
+        // The planet (~100GB OSM file) runs in about 6GB of memory with the node map in a memory-mapped file. Keep
+        // this low enough that the check still passes on a 4GB machine, since it is only an estimate.
+        osm_file_size * 4 / 100
     }
 
     fn cares_about(&self, input: &PartialInput) -> bool {

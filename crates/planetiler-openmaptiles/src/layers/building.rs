@@ -93,12 +93,12 @@ impl Building {
         Building {
             merge_z13_buildings: config.arguments.get_boolean(
                 "building_merge_z13",
-                "building layer: merge nearby buildings at z13",
+                "building: merge nearby buildings at z13",
                 true,
             ),
             hide_outlines_with_parts: config.arguments.get_boolean(
                 "building_hide_outlines_with_parts",
-                "building layer: set hide_3d on buildings that are mostly covered by building parts",
+                "building: set hide_3d on buildings mostly covered by building parts",
                 false,
             ),
         }
