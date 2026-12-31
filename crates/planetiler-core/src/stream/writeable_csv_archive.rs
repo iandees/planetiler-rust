@@ -26,6 +26,7 @@ use anyhow::bail;
 use crate::archive::tile_archive_config::Format;
 use crate::archive::tile_encoding_result::TileEncodingResult;
 use crate::archive::writeable_tile_archive::{TileWriter, WriteableTileArchive};
+use crate::config::arguments::Arguments;
 use crate::geo::tile_order::TileOrder;
 use crate::stream::stream_archive_config::StreamArchiveConfig;
 use crate::stream::stream_archive_utils::{self, base64_encode, hex_encode};
@@ -36,7 +37,7 @@ pub const OPTION_LINE_SEPARATOR: &str = "line_separator";
 pub const OPTION_BINARY_ENCODING: &str = "binary_encoding";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BinaryEncoding {
+pub(crate) enum BinaryEncoding {
     Base64,
     Hex,
 }
@@ -70,17 +71,16 @@ pub struct WriteableCsvArchive {
 }
 
 impl WriteableCsvArchive {
-    pub fn new_write_to_file(
+    /// Returns the column separator, line separator and binary encoding set by `options`.
+    pub(crate) fn read_options(
         format: Format,
-        path: &Path,
-        config: StreamArchiveConfig,
-    ) -> anyhow::Result<WriteableCsvArchive> {
+        options: &Arguments,
+    ) -> anyhow::Result<(String, String, BinaryEncoding)> {
         let default_column_separator = match format {
             Format::Csv => "','",
             Format::Tsv => "'\\t'",
             other => bail!("supported formats are csv and tsv but got {}", other.id()),
         };
-        let options = &config.more_options;
         let column_separator = stream_archive_utils::get_escaped_string(
             options,
             format,
@@ -102,6 +102,15 @@ impl WriteableCsvArchive {
             &format!("binary (tile) data encoding - one of {:?}", BinaryEncoding::ids()),
             "base64",
         ))?;
+        Ok((column_separator, line_separator, binary_encoding))
+    }
+
+    pub fn new_write_to_file(
+        format: Format,
+        path: &Path,
+        config: StreamArchiveConfig,
+    ) -> anyhow::Result<WriteableCsvArchive> {
+        let (column_separator, line_separator, binary_encoding) = Self::read_options(format, &config.more_options)?;
         Ok(WriteableCsvArchive {
             base: StreamArchiveBase::new(path, config)?,
             column_separator,

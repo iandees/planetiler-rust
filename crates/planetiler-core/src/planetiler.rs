@@ -1165,15 +1165,13 @@ impl Planetiler {
         let path = self.arguments.file(&format!("{name}_path"), &format!("{name} {type_} path"), default_path);
         let refresh = self.refresh_source(name);
         let mode = self.download_mode_for(name);
-        let url = if mode.enabled() || refresh {
-            let (key, description) = (format!("{name}_url"), format!("{name} {type_} url"));
-            match default_url {
-                Some(default) => Some(self.arguments.get_string(&key, &description, default)),
-                None => self.arguments.get_string_opt(&key, &description),
-            }
-        } else {
-            None
+        // read even when nothing gets downloaded, so that setting it is never an unknown option
+        let (key, description) = (format!("{name}_url"), format!("{name} {type_} url"));
+        let url = match default_url {
+            Some(default) => Some(self.arguments.get_string(&key, &description, default)),
+            None => self.arguments.get_string_opt(&key, &description),
         };
+        let url = url.filter(|_| mode.enabled() || refresh);
         SourceArgs { name: name.to_string(), path, url, mode, refresh }
     }
 
@@ -1369,7 +1367,7 @@ impl Planetiler {
     /// add `output.mbtiles?arg=value` or add command-line argument `mbtiles_arg=value`.
     pub fn set_output(&mut self, default_output_uri: impl AsRef<Path>) -> anyhow::Result<&mut Self> {
         let default = default_output_uri.as_ref().to_string_lossy().to_string();
-        let uri = self.arguments.get_string("output", "output tile archive URI", &default);
+        let uri = self.arguments.get_string("output|-o", "output tile archive URI", &default);
         self.output = Some(TileArchiveConfig::from(&uri)?);
         Ok(self)
     }
@@ -1381,7 +1379,7 @@ impl Planetiler {
         fallback: impl AsRef<Path>,
     ) -> anyhow::Result<&mut Self> {
         let default = fallback.as_ref().to_string_lossy().to_string();
-        let uri = self.arguments.get_string(&format!("output|{argument}"), "output tile archive path", &default);
+        let uri = self.arguments.get_string(&format!("output|{argument}|-o"), "output tile archive path", &default);
         self.output = Some(TileArchiveConfig::from(&uri)?);
         Ok(self)
     }
@@ -1509,9 +1507,26 @@ impl Planetiler {
         }
         self.ran = true;
 
-        if self.arguments.get_boolean("help", "show arguments then exit", false) {
+        let help = self.arguments.get_boolean("help|-h", "show arguments then exit", false);
+        if help {
             return Ok(());
-        } else if let Some(tests) = &self.only_run_tests {
+        }
+        let layer_stats_path = self.arguments.file(
+            "layer_stats",
+            "layer stats output path",
+            // default to <output file>.layerstats.tsv.gz
+            tile_size_stats::get_default_layerstats_path(
+                &output.get_local_path().unwrap_or_else(|| PathBuf::from("output")),
+            ),
+        );
+
+        // These get read while writing the output, so read them now for the check below.
+        tile_archives::read_options(&output, &self.config)?;
+        TileArchiveMetadata::from_profile(&*profile, &self.config);
+        // before anything gets deleted or downloaded
+        self.arguments.fail_on_unknown_options()?;
+
+        if let Some(tests) = &self.only_run_tests {
             let success = java_profile_validator::validate(&*profile, tests, &self.config)?;
             if !success {
                 bail!("Profile tests in {} failed", tests.display());
@@ -1531,15 +1546,6 @@ impl Planetiler {
         } else if output.exists() {
             bail!("{} already exists, use the --force argument to overwrite or --append.", output.uri);
         }
-
-        let layer_stats_path = self.arguments.file(
-            "layer_stats",
-            "layer stats output path",
-            // default to <output file>.layerstats.tsv.gz
-            tile_size_stats::get_default_layerstats_path(
-                &output.get_local_path().unwrap_or_else(|| PathBuf::from("output")),
-            ),
-        );
 
         let config = self.config.clone();
         if config.tile_write_threads < 1 {

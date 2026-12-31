@@ -52,17 +52,19 @@ pub fn main<S: AsRef<str>>(args: &[S]) -> anyhow::Result<()> {
     let config = PlanetilerConfig::from(&arguments)?;
     let stats = crate::stats::stats::in_memory();
     let download = arguments.get_boolean("download_osm_tile_weights|download", "download OSM tile weights file", false);
-    if download && !config.tile_weights.exists() {
-        crate::util::top_osm_tiles::download_precomputed(&crate::util::downloader::Downloader::create(config.clone()));
-    }
-    let tile_stats =
-        TilesetSummaryStatistics::with_weights(std::sync::Arc::new(TileWeights::read_from_file(&config.tile_weights)));
     let input_string = arguments.get_required_string("input", "input file")?;
     let input = TileArchiveConfig::from(&input_string)?;
     let output = match input.get_local_path() {
         Some(local) => arguments.file("output", "output file", get_default_layerstats_path(&local)),
         None => arguments.required_file("output", "output file")?,
     };
+    tile_archives::read_options(&input, &config)?;
+    arguments.fail_on_unknown_options()?;
+    if download && !config.tile_weights.exists() {
+        crate::util::top_osm_tiles::download_precomputed(&crate::util::downloader::Downloader::create(config.clone()));
+    }
+    let tile_stats =
+        TilesetSummaryStatistics::with_weights(std::sync::Arc::new(TileWeights::read_from_file(&config.tile_weights)));
     let timer = stats.start_stage("tilestats");
     let reader = tile_archives::new_reader(&input, &config)?;
     let updater = tile_stats.thread_local_updater();

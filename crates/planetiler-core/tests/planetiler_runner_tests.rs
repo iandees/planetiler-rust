@@ -80,14 +80,17 @@ fn read_tiles(
 fn run_osm(args: &str) {
     let temp = tempfile::tempdir().unwrap();
     let temp_dir = temp.path();
-    let arg_parsed = Arguments::from_args(&split_args(args));
-    let original_osm = resource(&arg_parsed.get_string("osm-test-path", "osm-test-path", "monaco-latest.osm.pbf"));
+    let mut all_args = vec![format!("--tmpdir={}", temp_dir.join("data").display())];
+    all_args.extend(split_args(args));
+    // the test's own options are read from the same arguments, so that they don't count as unknown
+    let arguments = Arguments::from_args(&all_args);
+    let original_osm = resource(&arguments.get_string("osm-test-path", "osm-test-path", "monaco-latest.osm.pbf"));
     let temp_osm = temp_dir.join("monaco-temp.osm.pbf");
     std::fs::copy(original_osm, &temp_osm).unwrap();
     let compression =
         if args.contains("tile-compression=none") { TileCompression::None } else { TileCompression::Gzip };
     let tile_format = if args.contains("tile-format=mlt") { TileFormat::Mlt } else { TileFormat::Mvt };
-    let format = arg_parsed.get_string("output-format", "", "mbtiles");
+    let format = arguments.get_string("output-format", "", "mbtiles");
     let (output_path, output_uri) = if format == "files" {
         let p = temp_dir.join("output");
         let uri = format!("{}?format=files", p.display());
@@ -97,9 +100,7 @@ fn run_osm(args: &str) {
         (p.clone(), p.display().to_string())
     };
 
-    let mut all_args = vec![format!("--tmpdir={}", temp_dir.join("data").display())];
-    all_args.extend(split_args(args));
-    let mut planetiler = Planetiler::create(Arguments::from_args(&all_args)).unwrap();
+    let mut planetiler = Planetiler::create(arguments).unwrap();
     planetiler
         .set_profile(BuildingsAndPlaces)
         .add_osm_source("osm", &temp_osm)
@@ -463,10 +464,11 @@ fn test_planetiler_runner_shapefile() {
 fn run_geopackage(args: &str) {
     let temp = tempfile::tempdir().unwrap();
     let mbtiles = temp.path().join("output.mbtiles");
-    let input_file = Arguments::from_args(&split_args(args)).get_string("input-file", "", "geopackage.gpkg.zip");
     let mut all_args = split_args(args);
     all_args.push(tmpdir_arg(temp.path()));
-    let mut planetiler = Planetiler::create(Arguments::from_args(&all_args)).unwrap();
+    let arguments = Arguments::from_args(&all_args);
+    let input_file = arguments.get_string("input-file", "", "geopackage.gpkg.zip");
+    let mut planetiler = Planetiler::create(arguments).unwrap();
     planetiler
         .set_profile(FnProfile(|source, features| {
             let name = source.get_string("name");

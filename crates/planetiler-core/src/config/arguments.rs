@@ -14,7 +14,7 @@
 //! Java also reads JVM system properties (`-Dplanetiler.key=value`); there's no equivalent in Rust, so
 //! [`Arguments::from_env_or_args`] only reads command-line arguments and environment variables.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,15 +28,45 @@ use parking_lot::Mutex;
 use crate::geo::envelope::Envelope;
 use crate::geo::geo_utils;
 use crate::stats::stats::StatsRef;
+use crate::util::edit_distance;
 
-type Provider = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+/// Looks up a normalized key; the flag says whether this counts as reading the option.
+type Provider = Arc<dyn Fn(&str, bool) -> Option<String> + Send + Sync>;
 type Keys = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+
+/// What a command line or config file set, and which of those keys have been asked for.
+#[derive(Default)]
+struct UserInput {
+    /// Normalized key to whether it was a bare word rather than `--key` or `key=value`.
+    set: IndexMap<String, bool>,
+    looked_up: Mutex<HashSet<String>>,
+}
+
+impl UserInput {
+    fn provider(self: Arc<UserInput>, values: Arc<IndexMap<String, String>>) -> Provider {
+        Arc::new(move |key, read| {
+            if read {
+                let mut looked_up = self.looked_up.lock();
+                if !looked_up.contains(key) {
+                    looked_up.insert(key.to_string());
+                }
+            }
+            values.get(key).cloned()
+        })
+    }
+}
+
+/// Booleans set to something that is neither true nor false, shared by every view of the same arguments.
+type BadValues = Arc<Mutex<BTreeSet<String>>>;
 
 /// Source of configuration options. Cheap to clone.
 #[derive(Clone)]
 pub struct Arguments {
     provider: Provider,
     keys: Keys,
+    /// The command line and config file behind this instance, checked by [`Arguments::fail_on_unknown_options`].
+    inputs: Vec<Arc<UserInput>>,
+    bad_values: BadValues,
     silent: Arc<AtomicBool>,
     log_once: Option<Arc<Mutex<HashMap<String, usize>>>>,
 }
@@ -71,7 +101,33 @@ fn normalize(key: &str) -> String {
 
 impl Arguments {
     fn new(provider: Provider, keys: Keys) -> Arguments {
-        Arguments { provider, keys, silent: Arc::new(AtomicBool::new(false)), log_once: None }
+        Arguments {
+            provider,
+            keys,
+            inputs: vec![],
+            bad_values: BadValues::default(),
+            silent: Arc::new(AtomicBool::new(false)),
+            log_once: None,
+        }
+    }
+
+    /// Returns a view of `self` with a different `provider` and `keys`, that still tracks which options get read.
+    fn derive(&self, provider: Provider, keys: Keys) -> Arguments {
+        Arguments { inputs: self.inputs.clone(), bad_values: self.bad_values.clone(), ..Arguments::new(provider, keys) }
+    }
+
+    /// Values from a command line or config file, where each one has to be read by something.
+    fn user_input(values: IndexMap<String, String>, words: HashSet<String>) -> Arguments {
+        let input = Arc::new(UserInput {
+            set: values.keys().map(|key| (key.clone(), words.contains(key))).collect(),
+            looked_up: Mutex::default(),
+        });
+        let values = Arc::new(values);
+        let keys = values.clone();
+        let mut result =
+            Arguments::new(input.clone().provider(values), Arc::new(move || keys.keys().cloned().collect()));
+        result.inputs.push(input);
+        result
     }
 
     /// Empty arguments.
@@ -89,7 +145,10 @@ impl Arguments {
         let updated: Arc<IndexMap<String, String>> =
             Arc::new(map.into_iter().map(|(k, v)| (normalize(k.as_ref()), v.into())).collect());
         let keys = updated.clone();
-        Arguments::new(Arc::new(move |key| updated.get(key).cloned()), Arc::new(move || keys.keys().cloned().collect()))
+        Arguments::new(
+            Arc::new(move |key, _| updated.get(key).cloned()),
+            Arc::new(move || keys.keys().cloned().collect()),
+        )
     }
 
     /// Returns arguments parsed from a properties-style map (Java's `Arguments.from(Properties)`); keys are matched
@@ -98,7 +157,7 @@ impl Arguments {
         let properties = Arc::new(properties);
         let keys = properties.clone();
         Arguments::new(
-            Arc::new(move |key| properties.get(key).cloned()),
+            Arc::new(move |key, _| properties.get(key).cloned()),
             Arc::new(move || keys.keys().cloned().collect()),
         )
     }
@@ -106,39 +165,46 @@ impl Arguments {
     /// Returns arguments parsed from command-line arguments.
     ///
     /// For example to set `key=value`: `planetiler key=value` or `planetiler --key value`, or to set `key=true`:
-    /// `planetiler --key`.
+    /// `planetiler --key` (or `-k` for options with a one-letter form). `--no-key` sets a true/false option to false.
+    /// Blank arguments are ignored. A bare word sets `word=true`, so it gets reported as an unexpected argument unless
+    /// something reads it.
     pub fn from_args<S: AsRef<str>>(args: &[S]) -> Arguments {
         let mut parsed: IndexMap<String, String> = IndexMap::new();
-        let mut i = 0;
-        while i < args.len() {
-            let arg = args[i].as_ref().trim();
-            let (raw_key, value) = match arg.split_once('=') {
-                Some((k, v)) => (k, Some(v)),
-                None => (arg, None),
-            };
-            let key = raw_key.trim_start_matches(|c: char| c.is_whitespace() || c == '-').to_string();
-            if let Some(value) = value {
-                parsed.insert(key, value.to_string());
-            } else if arg.starts_with('-') {
-                if i >= args.len() - 1 || args[i + 1].as_ref().trim().starts_with('-') {
-                    parsed.insert(key, "true".to_string());
-                } else {
-                    i += 1;
-                    parsed.insert(key, args[i].as_ref().trim().to_string());
-                }
-            } else {
-                parsed.insert(key, "true".to_string());
+        let mut words = HashSet::new();
+        // scripts may pass "" for unset variables
+        let mut args = args.iter().map(|a| a.as_ref().trim()).filter(|a| !a.is_empty()).peekable();
+        let mut only_words = false;
+        while let Some(arg) = args.next() {
+            if arg == "--" && !only_words {
+                only_words = true;
+                continue;
             }
-            i += 1;
+            let (raw_key, value) = match arg.split_once('=') {
+                Some((k, v)) if !only_words => (k, Some(v)),
+                _ => (arg, None),
+            };
+            let key = normalize(raw_key.trim_start_matches(|c: char| c.is_whitespace() || c == '-'));
+            let value = match value {
+                Some(value) => value.to_string(),
+                None if !only_words && arg.starts_with('-') => {
+                    args.next_if(|next| !next.starts_with('-')).unwrap_or("true").to_string()
+                }
+                None => {
+                    words.insert(if only_words { arg.to_string() } else { key.clone() });
+                    "true".to_string()
+                }
+            };
+            parsed.insert(if only_words { arg.to_string() } else { key }, value);
         }
-        Arguments::of_map(parsed)
+        Arguments::user_input(parsed, words)
     }
 
     /// Returns arguments provided from a `.properties` file.
     pub fn from_config_file(path: &Path) -> anyhow::Result<Arguments> {
         let contents =
             std::fs::read_to_string(path).with_context(|| format!("Unable to load config file: {}", path.display()))?;
-        Ok(Arguments::from_properties(parse_properties(&contents)))
+        let properties = parse_properties(&contents).into_iter().map(|(k, v)| (normalize(&k), v)).collect();
+        Ok(Arguments::user_input(properties, HashSet::new()))
     }
 
     /// Returns arguments parsed from environment variables prefixed with `PLANETILER_`.
@@ -153,7 +219,7 @@ impl Arguments {
         getter: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
         keys: impl Fn() -> Vec<String> + Send + Sync + 'static,
     ) -> Arguments {
-        Self::from_prefixed(Arc::new(getter), Arc::new(keys), "PLANETILER", "_", true)
+        Self::from_prefixed(Arc::new(move |key, _| getter(key)), Arc::new(keys), "PLANETILER", "_", true)
     }
 
     /// Returns arguments from JVM-style properties prefixed with `planetiler.`, with a custom getter and key listing.
@@ -163,7 +229,7 @@ impl Arguments {
         getter: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
         keys: impl Fn() -> Vec<String> + Send + Sync + 'static,
     ) -> Arguments {
-        Self::from_prefixed(Arc::new(getter), Arc::new(keys), "planetiler", ".", false)
+        Self::from_prefixed(Arc::new(move |key, _| getter(key)), Arc::new(keys), "planetiler", ".", false)
     }
 
     /// Returns arguments parsed from command-line arguments or environment variables, in that priority order.
@@ -200,38 +266,90 @@ impl Arguments {
                 .collect()
         });
         let forward = move |key: &str| normalize_with(&format!("{prefix}{separator}{key}"), &separator, upper_case);
-        Arguments::new(Arc::new(move |key| provider(&forward(key))), keys)
+        Arguments::new(Arc::new(move |key, read| provider(&forward(key), read)), keys)
     }
 
+    /// Returns the value of the first name in `key` (`name|old_name|-s`) that is set. Every name counts as read, so
+    /// that setting two of them doesn't report one as unknown.
     fn get(&self, key: &str) -> Option<String> {
+        self.lookup(key, true)
+    }
+
+    fn lookup(&self, key: &str, read: bool) -> Option<String> {
+        let mut result = None;
         for (i, option) in key.split('|').enumerate() {
             let option = option.trim();
-            if let Some(value) = (self.provider)(&normalize(option)) {
-                if i != 0 {
+            // a name starting with one dash is a short form, like -f, rather than a deprecated name
+            let short = option.starts_with('-');
+            let value = (self.provider)(&normalize(option.trim_start_matches('-')), read);
+            if result.is_none() && value.is_some() {
+                if i != 0 && !short && read {
                     tracing::warn!("Argument '{option}' is deprecated");
                 }
-                return Some(value);
+                result = value;
             }
         }
-        None
+        result
     }
 
     /// Chain two argument providers so that `other` is used as a fallback to `self`.
     pub fn or_else(&self, other: Arguments) -> Arguments {
         let us = self.clone();
         let other_for_keys = other.clone();
+        let other_inputs = other.inputs.clone();
         let our_keys = self.keys.clone();
-        let result = Arguments::new(
-            Arc::new(move |key| us.get(key).or_else(|| other.get(key))),
+        let mut result = self.derive(
+            Arc::new(move |key, read| us.lookup(key, read).or_else(|| other.lookup(key, read))),
             Arc::new(move || {
                 let mut seen = HashSet::new();
                 (other_for_keys.keys)().into_iter().chain(our_keys()).filter(|k| seen.insert(k.clone())).collect()
             }),
         );
+        result.inputs.extend(other_inputs);
         if self.silenced() {
             result.silence();
         }
         result
+    }
+
+    /// Fails if an option set on the command line or in a config file hasn't been read, or if a true/false option was
+    /// set to something else. Call it once everything has read its options.
+    pub fn fail_on_unknown_options(&self) -> anyhow::Result<()> {
+        let problems = self.unknown_options();
+        if !problems.is_empty() {
+            bail!("{}, see planetiler --help", problems.join(", "));
+        }
+        Ok(())
+    }
+
+    fn unknown_options(&self) -> Vec<String> {
+        let mut set = BTreeMap::new();
+        let mut looked_up = BTreeSet::new();
+        for input in &self.inputs {
+            set.extend(input.set.iter().map(|(k, v)| (k.clone(), *v)));
+            looked_up.extend(input.looked_up.lock().iter().cloned());
+        }
+        let known: Vec<&str> =
+            looked_up.iter().map(String::as_str).filter(|k| k.len() > 1 && !k.starts_with("no_")).collect();
+        let display = |key: &str| match key.len() {
+            1 => format!("-{key}"),
+            _ => format!("--{}", key.replace('_', "-")),
+        };
+        let mut problems: Vec<String> = set
+            .into_iter()
+            .filter(|(key, _)| !looked_up.contains(key))
+            .map(|(key, word)| {
+                if word {
+                    format!("unexpected argument \"{key}\" (the profile or command goes first, before its options)")
+                } else {
+                    let closest = edit_distance::closest(&key, known.iter().copied())
+                        .map_or(String::new(), |c| format!(" (did you mean {}?)", display(c)));
+                    format!("unknown option {}{closest}", display(&key))
+                }
+            })
+            .collect();
+        problems.extend(self.bad_values.lock().iter().cloned());
+        problems
     }
 
     /// Returns the trimmed value of an argument without logging it.
@@ -376,18 +494,41 @@ impl Arguments {
         Ok(path)
     }
 
-    /// Returns a boolean parsed from `key` where `"true"` (case-insensitive) is true and anything else is false.
+    /// Returns a boolean parsed from `key` (`true`, `yes`, `on` or `1`, and `false`, `no`, `off` or `0`, or
+    /// `--no-key`), or `default_value` if missing. Anything else counts as false and gets reported by
+    /// [`Arguments::fail_on_unknown_options`].
     pub fn get_boolean(&self, key: &str, description: &str, default_value: bool) -> bool {
-        let value = self.get_arg(key).map_or(default_value, |v| v.eq_ignore_ascii_case("true"));
+        let value = self.boolean_value(key).unwrap_or(default_value);
         self.log_arg_value(key, description, &value);
         value
     }
 
     /// Returns a boolean parsed from `key` or `None` if not specified.
     pub fn get_boolean_object(&self, key: &str, description: &str) -> Option<bool> {
-        let value = self.get_arg(key).map(|v| v.eq_ignore_ascii_case("true"));
+        let value = self.boolean_value(key);
         self.log_arg_value(key, description, &value.map_or("null".to_string(), |v| v.to_string()));
         value
+    }
+
+    fn boolean_value(&self, key: &str) -> Option<bool> {
+        let name = key.split('|').next().unwrap_or(key).trim();
+        let negated = format!("no_{name}");
+        let (key, value, negate) = match self.get_arg(key) {
+            Some(value) => (name.to_string(), value, false),
+            None => (negated.clone(), self.get_arg(&negated)?, true),
+        };
+        let parsed = match value.to_lowercase().as_str() {
+            "true" | "yes" | "on" | "1" => true,
+            "false" | "no" | "off" | "0" => false,
+            _ => {
+                let key = key.replace('_', "-");
+                self.bad_values
+                    .lock()
+                    .insert(format!("invalid value for --{key}: \"{value}\" (expected true or false)"));
+                false
+            }
+        };
+        Some(parsed != negate)
     }
 
     /// Returns a list parsed from `key` where values are separated by commas.
@@ -487,7 +628,8 @@ impl Arguments {
     pub fn to_map(&self) -> BTreeMap<String, String> {
         let mut result = BTreeMap::new();
         for key in (self.keys)() {
-            if let Some(value) = self.get(&key) {
+            // listing the values doesn't count as reading each option, which would hide typos
+            if let Some(value) = self.lookup(&key, false) {
                 result.insert(normalize(&key), value);
             }
         }
@@ -499,6 +641,8 @@ impl Arguments {
         Arguments {
             provider: self.provider.clone(),
             keys: self.keys.clone(),
+            inputs: self.inputs.clone(),
+            bad_values: self.bad_values.clone(),
             silent: Arc::new(AtomicBool::new(self.silenced())),
             log_once: Some(Arc::new(Mutex::new(HashMap::new()))),
         }
@@ -506,20 +650,21 @@ impl Arguments {
 
     /// Returns a copy of this instance that is not silenced and logs every value.
     pub fn copy(&self) -> Arguments {
-        Arguments::new(self.provider.clone(), self.keys.clone())
+        self.derive(self.provider.clone(), self.keys.clone())
     }
 
     /// Returns a new arguments instance that translates requests for `"key"` to `"prefix_key"`.
     pub fn with_prefix(&self, prefix: &str) -> Arguments {
-        Self::from_prefixed(self.provider.clone(), self.keys.clone(), prefix, "_", false)
+        let prefixed = Self::from_prefixed(self.provider.clone(), self.keys.clone(), prefix, "_", false);
+        self.derive(prefixed.provider, prefixed.keys)
     }
 
     /// Returns a view of this instance that only supports requests for `allowed_keys`.
     pub fn subset(&self, allowed_keys: &[&str]) -> Arguments {
         let allowed: Arc<HashSet<String>> = Arc::new(allowed_keys.iter().map(|k| normalize(k)).collect());
         let (allowed2, provider, keys) = (allowed.clone(), self.provider.clone(), self.keys.clone());
-        Arguments::new(
-            Arc::new(move |key| if allowed.contains(&normalize(key)) { provider(key) } else { None }),
+        self.derive(
+            Arc::new(move |key, read| if allowed.contains(&normalize(key)) { provider(key, read) } else { None }),
             Arc::new(move || keys().into_iter().filter(|k| allowed2.contains(&normalize(k))).collect()),
         )
     }
@@ -532,7 +677,7 @@ impl Arguments {
         let mut names = key.trim_start_matches('-').split('|').map(str::trim);
         // A default for the main name alone would beat an alias the user set, since the main name gets looked up
         // first.
-        if names.clone().any(|name| (self.provider)(&normalize(name)).is_some()) {
+        if names.clone().any(|name| (self.provider)(&normalize(name.trim_start_matches('-')), false).is_some()) {
             return self.clone();
         }
         let main_name = names.next().unwrap_or_default();
@@ -1024,6 +1169,76 @@ mod tests {
         assert_eq!(Some(true), args.get_boolean_object("BOOL_TRUE", "test"));
         assert_eq!(Some(false), args.get_boolean_object("BOOL_FALSE", "test"));
         assert_eq!(Some(false), args.get_boolean_object("BOOL_NO", "test"));
+    }
+
+    fn unknown(args: &[&str], read: impl Fn(&Arguments)) -> Vec<String> {
+        let args = Arguments::from_args(args);
+        read(&args);
+        args.unknown_options()
+    }
+
+    #[test]
+    fn unknown_options_are_reported() {
+        let read = |a: &Arguments| {
+            a.get_integer("maxzoom", "", 14).unwrap();
+            a.get_string_opt("area", "");
+        };
+        assert_eq!(Vec::<String>::new(), unknown(&["--maxzoom=15", "--area", "monaco", "", " "], read));
+        assert_eq!(
+            vec![
+                "unknown option --maxzom (did you mean --maxzoom?)",
+                "unexpected argument \"shortbread\" (the profile or command goes first, before its options)"
+            ],
+            unknown(&["--maxzom=15", "shortbread"], read)
+        );
+        assert_eq!(vec!["unknown option -x"], unknown(&["-x"], read));
+        assert!(Arguments::from_args(&["--maxzom=1"]).fail_on_unknown_options().is_err());
+    }
+
+    #[test]
+    fn short_and_negated_flags() {
+        let args = Arguments::from_args(&["-f", "--no-color", "-o", "a.pmtiles"]);
+        assert!(args.get_boolean("force|-f", "", false));
+        assert_eq!(Some(false), args.get_boolean_object("color", ""));
+        assert_eq!("a.pmtiles", args.get_string("output|mbtiles|-o", "", ""));
+        assert_eq!(Vec::<String>::new(), args.unknown_options());
+    }
+
+    #[test]
+    fn invalid_boolean_is_reported() {
+        assert_eq!(
+            vec!["invalid value for --force: \"data.osm.pbf\" (expected true or false)"],
+            unknown(&["--force", "data.osm.pbf"], |a| {
+                a.get_boolean("force", "", false);
+            })
+        );
+    }
+
+    #[test]
+    fn views_count_as_reading() {
+        let read = |a: &Arguments| {
+            a.with_prefix("mbtiles").get_boolean("compact", "", true);
+            a.subset(&["sub"]).get_arg("sub");
+            a.copy().get_arg("new|old");
+        };
+        assert_eq!(Vec::<String>::new(), unknown(&["--mbtiles-compact", "--sub=1", "--new=1", "--old=2"], read));
+    }
+
+    #[test]
+    fn listing_and_defaults_dont_count_as_reading() {
+        let args = Arguments::from_args(&["--old-output=b.mbtiles"]);
+        args.to_map();
+        args.with_default("output|old_output", "a.pmtiles");
+        assert_eq!(vec!["unknown option --old-output"], args.unknown_options());
+    }
+
+    #[test]
+    fn config_file_options_are_checked() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(file, "max-zoom-typo=1\nthreads=2").unwrap();
+        let args = Arguments::from_args_or_config_file(&[format!("config={}", file.path().display())]).unwrap();
+        args.threads().unwrap();
+        assert_eq!(vec!["unknown option --max-zoom-typo"], args.unknown_options());
     }
 
     #[test]

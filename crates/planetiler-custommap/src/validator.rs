@@ -144,7 +144,9 @@ pub fn main<S: AsRef<str>>(args: &[S]) -> anyhow::Result<bool> {
         _ => (None, args),
     };
     let arguments = Arguments::from_env_or_args(rest);
-    SchemaValidator::new(&arguments, schema_file, std::io::stdout())?.run_or_watch()
+    let mut validator = SchemaValidator::new(&arguments, schema_file, std::io::stdout())?;
+    arguments.fail_on_unknown_options()?;
+    validator.run_or_watch()
 }
 
 #[cfg(test)]

@@ -37,7 +37,7 @@ fn openmaptiles(args: &[String]) -> anyhow::Result<ExitCode> {
 /// The arguments of the OpenMapTiles task, which writes PMTiles unless an output is set.
 fn openmaptiles_arguments(args: &[String]) -> anyhow::Result<Arguments> {
     Ok(Arguments::from_args_or_config_file(args)?
-        .with_default("output|mbtiles", Path::new("data").join("output.pmtiles").display()))
+        .with_default("output|mbtiles|-o", Path::new("data").join("output.pmtiles").display()))
 }
 
 fn custom(args: &[String]) -> anyhow::Result<ExitCode> {

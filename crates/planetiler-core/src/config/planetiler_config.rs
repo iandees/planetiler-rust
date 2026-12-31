@@ -192,7 +192,7 @@ impl PlanetilerConfig {
             "tile_write_threads",
         )?;
         let log_interval = arguments.get_duration("loginterval", "time between logs", "10s")?;
-        let force = arguments.get_boolean("force", "overwriting output file and ignore disk/RAM warnings", false);
+        let force = arguments.get_boolean("force|-f", "overwriting output file and ignore disk/RAM warnings", false);
         let append = arguments.get_boolean(
             "append",
             &format!("append to the output file - only supported by {APPEND_FORMATS}"),

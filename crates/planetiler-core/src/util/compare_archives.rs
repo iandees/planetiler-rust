@@ -228,6 +228,10 @@ pub fn main<S: AsRef<str>>(args: &[S]) -> anyhow::Result<i32> {
     };
     let strict = arguments.get_boolean("strict", "set to false to only fail on tile diffs", true);
     let config = PlanetilerConfig::from(&arguments)?;
+    for input in [&input1, &input2] {
+        crate::archive::tile_archives::read_options(input, &config)?;
+    }
+    arguments.fail_on_unknown_options()?;
     info!("archive 1: {}", input1.uri);
     info!("archive 2: {}", input2.uri);
     match compare(&input1, &input2, &config, &options) {

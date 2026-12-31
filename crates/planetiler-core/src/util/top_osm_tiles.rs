@@ -157,6 +157,8 @@ fn run_main(
         default_threads,
     )?;
 
+    arguments.fail_on_unknown_options()?;
+
     let to_download = (0..days.max(0) as u64).map(|i| today - chrono::Days::new(i)).collect();
     create(downloader, stats)
         .run(threads.max(1) as usize, top_n.max(0) as usize, max_zoom.max(0) as u32, to_download)?

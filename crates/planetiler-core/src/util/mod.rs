@@ -9,6 +9,7 @@ pub mod common_string_encoder;
 pub mod compare_archives;
 pub mod completable_futures;
 pub mod downloader;
+pub mod edit_distance;
 pub mod file_utils;
 pub mod file_watcher;
 pub mod format;
