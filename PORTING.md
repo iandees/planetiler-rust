@@ -1,8 +1,8 @@
 # Porting Planetiler to Rust
 
 This repo is a port of [onthegomap/planetiler](https://github.com/onthegomap/planetiler) (Java) to Rust.
-The upstream reference checkout lives at `../planetiler-ref/planetiler` (commit `8a714af`, OpenMapTiles submodule
-`60b0ea8`).
+The upstream reference checkout lives at `../planetiler-ref/planetiler` (commit `7454b3a`, OpenMapTiles submodule
+`b78e40e`).
 
 ## Port status
 
@@ -20,6 +20,8 @@ in every stage. Details, methodology and component benchmarks: [bench/RESULTS.md
 
 **Intentional differences from Java:**
 
+- Upstream's native Java Shortbread profile (the `planetiler-shortbread` submodule, upstream #1598) is not ported; only
+  the YAML `shortbread.yml` sample is.
 - Profiles are Rust code implementing `planetiler_core::profile::Profile`; there's no JVM plugin loading. YAML
   schemas work the same way.
 - JVM options don't apply (no `-Xmx`). Memory checks use physical memory; `--nodemap-storage`/`--nodemap-type` and
