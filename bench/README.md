@@ -29,3 +29,8 @@ java -cp ../planetiler-ref/planetiler/planetiler-benchmarks/target/*-with-deps.j
 ```
 
 End-to-end runs use the same input extract and profile on both sides; see `RESULTS.md` for commands.
+
+The OpenMapTiles sources are now `lake_centerline.parquet`, `water_polygons.parquet` and `natural_earth/` in
+`$SOURCES` (run `planetiler --only-download --download_dir=$SOURCES` to fetch them, plus the Monaco extract). The
+numbers in `RESULTS.md` were measured with the older shapefile and SQLite sources. A Java jar that predates the change
+reads those older files, so point `DIST_JAR` at a current build to compare like with like.

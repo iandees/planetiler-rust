@@ -156,7 +156,7 @@ impl NaturalEarthProcessor for WaterName {
                         "ne_marine_polys",
                         &format!(
                             "Error getting geometry for natural earth feature {table} {}",
-                            feature.get_tag("ogc_fid").unwrap_or(&Value::Null)
+                            feature.get_tag("ne_id").unwrap_or(&Value::Null)
                         ),
                     ),
                 }

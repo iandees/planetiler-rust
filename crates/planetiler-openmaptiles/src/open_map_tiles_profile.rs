@@ -50,6 +50,32 @@ pub const WATER_POLYGON_SOURCE: &str = "water_polygons";
 pub const NATURAL_EARTH_SOURCE: &str = "natural_earth";
 pub const OSM_SOURCE: &str = "osm";
 
+/// The [Natural Earth](https://www.naturalearthdata.com/) tables the layers read, as `<scale>/<theme>/<table>`.
+pub const NATURAL_EARTH_TABLES: &[&str] = &[
+    "10m/cultural/ne_10m_admin_0_boundary_lines_land",
+    "10m/cultural/ne_10m_admin_0_countries",
+    "10m/cultural/ne_10m_admin_1_states_provinces",
+    "10m/cultural/ne_10m_admin_1_states_provinces_lines",
+    "10m/cultural/ne_10m_populated_places",
+    "10m/physical/ne_10m_antarctic_ice_shelves_polys",
+    "10m/physical/ne_10m_geography_marine_polys",
+    "10m/physical/ne_10m_glaciated_areas",
+    "10m/physical/ne_10m_lakes",
+    "10m/physical/ne_10m_ocean",
+    "50m/cultural/ne_50m_admin_0_boundary_lines_land",
+    "50m/cultural/ne_50m_urban_areas",
+    "50m/physical/ne_50m_antarctic_ice_shelves_polys",
+    "50m/physical/ne_50m_glaciated_areas",
+    "50m/physical/ne_50m_lakes",
+    "50m/physical/ne_50m_ocean",
+    "50m/physical/ne_50m_rivers_lake_centerlines",
+    "110m/cultural/ne_110m_admin_0_boundary_lines_land",
+    "110m/physical/ne_110m_glaciated_areas",
+    "110m/physical/ne_110m_lakes",
+    "110m/physical/ne_110m_ocean",
+    "110m/physical/ne_110m_rivers_lake_centerlines",
+];
+
 /// Layers implement this to subscribe to elements from [natural earth](https://www.naturalearthdata.com/).
 pub trait NaturalEarthProcessor: Send + Sync {
     /// Process an element from `table` in the natural earth source (see [`Profile::process_feature`]).
@@ -396,13 +422,14 @@ impl Profile for OpenMapTilesProfile {
     }
 
     fn estimate_output_bytes(&self, osm_file_size: u64) -> u64 {
-        // in late 2021, a 60gb OSM file generated a 100GB output file
-        osm_file_size * 100 / 60
+        // in late 2026, a 100GB planet OSM file generated an 86GB output file
+        osm_file_size
     }
 
     fn estimate_ram_required(&self, osm_file_size: u64) -> u64 {
-        // 20gb for a 67gb OSM file is safe, although less might be OK too
-        osm_file_size * 20 / 67
+        // The planet (~100GB OSM file) runs in about 6GB of memory with the node map in a memory-mapped file. Keep
+        // this low enough that the check still passes on a 4GB machine, since it is only an estimate.
+        osm_file_size * 4 / 100
     }
 
     fn cares_about(&self, input: &PartialInput) -> bool {

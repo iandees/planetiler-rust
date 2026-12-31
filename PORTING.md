@@ -779,15 +779,21 @@ per-source closures, and builds one `MultiExpression<RowDispatch>` index over al
 handles are dropped) plus a `bool` index for `cares_about_wikidata_translation` (evaluated on a borrowed
 tags+geometry-type view instead of building a `SimpleFeature`). `ExtraLayers` -> `addons::create`.
 
-**Main.** `OpenMapTilesMain.run` -> `open_map_tiles_main::setup(&Arguments) -> OpenMapTilesSetup` (default languages,
-`wikidata_names.json` path, the four `SourceSpec`s with default paths/URLs, `mbtiles` output) and `create_profile(..)`;
-`configure(&Arguments) -> Planetiler` applies it to the runner (profile built lazily with `set_profile_provider` from
-`p.translations()`), `run`/`main` run it. Sources: `lake_centerlines` (shapefile, EPSG:3857,
-`data/sources/lake_centerline.shp.zip`, `https://dev.maptiler.download/geodata/omt/lake_centerline.shp.zip`),
-`water_polygons` (shapefile, `data/sources/water-polygons-split-3857.zip`,
-`https://osmdata.openstreetmap.de/download/water-polygons-split-3857.zip`), `natural_earth` (sqlite,
-`data/sources/natural_earth_vector.sqlite.zip`, `https://dev.maptiler.download/geodata/omt/natural_earth_vector.sqlite.zip`),
-`osm` (`data/sources/<area>.osm.pbf`, `geofabrik:<area>` or `aws:latest` for `planet`; `--area` defaults to `monaco`).
+**Main.** `OpenMapTilesMain.run` -> `open_map_tiles_main::run`/`main`; `configure(&Arguments) -> Planetiler` sets up
+the runner without running it (profile built lazily with `set_profile_provider` from `p.translations()`), and
+`create_profile(..)` builds the profile. Sources, read together before OSM: `lake_centerlines`
+(`data/sources/lake_centerline.parquet`) and `water_polygons` (`data/sources/water_polygons.parquet`), GeoParquet from
+`https://planetiler.onthegomap.com/` read with range requests; `natural_earth` (one shapefile zip per
+`NATURAL_EARTH_TABLES` entry from `naciscdn.org` in `data/sources/natural_earth/`, lowercase attribute names, empty
+strings as null); `osm` (`add_osm_source_for_area`, `--area` defaults to `monaco`). Monaco output is the same as with
+the older shapefile and SQLite sources except for feature IDs. The task itself defaults to `data/output.mbtiles`; the
+CLI changes that to `data/output.pmtiles` (upstream #1721). Unlike upstream, `--mbtiles` still works as a deprecated
+name for `--output`.
+
+Upstream changes through OpenMapTiles #360 that don't apply: YAML thread safety (#354, `serde_yaml` has no shared
+parser), deprecated Java API removal (#360) and CI changes (#353). `boundary` checks the final bounds through
+`finish`'s `feature_collector::Factory` to decide the level of the unclosed-polygon message, since the profile's own
+config has no inferred bounds.
 
 **Utilities.** `OmtLanguageUtils.getNames(tags, translations)` -> `omt_language_utils::get_names(&Tags,
 Option<&Translations>) -> Tags`; `Utils.coalesce` is `Option::or`; `elevationTags` -> `utils::elevation_tags[_str]`;
@@ -801,7 +807,8 @@ of that port with the same API (`TODO(port)`: replace with `pub(crate) use plane
 **Tests.** `AbstractLayerTest` -> `test_support` (`LayerTest`, `assert_features`, `assert_covers_zoom_range`,
 feature constructors, `to_map`/`assert_submap` copies of the core test helpers, `SharedWikidataTranslations` so tests
 can add wikidata translations after building `Translations`). Per-layer tests live in each layer file.
-`tests/open_map_tiles_test.rs` ports `OpenMapTilesTest` (Monaco end-to-end, all counts match Java).
+`tests/open_map_tiles_test.rs` ports `OpenMapTilesTest` (Monaco end-to-end, all counts match Java), with the
+upstream Parquet and Natural Earth shapefile test resources.
 
 ### Planetiler orchestrator notes (`planetiler::Planetiler`, CLI, examples)
 
@@ -852,8 +859,8 @@ p.run()?;
   with an empty layer (like Java) when all of a layer's features are removed by `unscale/removePointsOutsideBuffer`;
   `test_utils::validate_geometry` uses JTS `isSimple` semantics like Java's `TestUtils`; custommap reads OSM tags via
   `WithTags::tags` (OSM features have empty `base().tags`); `extract_from_zip` handles relative tmp dirs.
-- CLI (`crates/planetiler/src/main.rs`): `planetiler [task] [args]`, tasks as in `Main.java` (`openmaptiles` default
-  with the maptiler URL overrides, `custom`, `shortbread`, `*.yml` first arg, `example-*`, `overture`, `osm-qa`,
+- CLI (`crates/planetiler/src/main.rs`): `planetiler [task] [args]`, tasks as in `Main.java` (`openmaptiles` default,
+  writing PMTiles unless an output is set; `custom`, `shortbread`, `*.yml` first arg, `example-*`, `overture`, `osm-qa`,
   `verify`/`verify-schema`, `verify-mbtiles`, `verify-monaco`, `stats`, `compare`). Logging via `tracing-subscriber` (`RUST_LOG`), messages
   written verbatim so progress-log ANSI colors render.
 - Examples: `planetiler_examples::<module>::{main(args), run(..)}` for `toilets_overlay`, `toilets_overlay_low_level_api`,
