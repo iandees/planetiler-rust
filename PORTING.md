@@ -20,8 +20,6 @@ in every stage. Details, methodology and component benchmarks: [bench/RESULTS.md
 
 **Intentional differences from Java:**
 
-- Upstream's native Java Shortbread profile (the `planetiler-shortbread` submodule, upstream #1598) is not ported; only
-  the YAML `shortbread.yml` sample is.
 - Profiles are Rust code implementing `planetiler_core::profile::Profile`; there's no JVM plugin loading. YAML
   schemas work the same way.
 - JVM options don't apply (no `-Xmx`). Memory checks use physical memory; `--nodemap-storage`/`--nodemap-type` and
