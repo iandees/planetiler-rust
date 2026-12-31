@@ -888,6 +888,25 @@ fn test_bound_filters() {
 }
 
 #[test]
+fn test_bounds_and_polygon_filters() {
+    let poly_path = resource("bottomrightearth.poly").to_string_lossy().into_owned();
+    let result = run_for_bounds_test(0, 2, &[("bounds", "1,-85.05113,90,-1"), ("polygon", &poly_path)]);
+
+    let mut expected: Vec<TileCoord> = [
+        (0, 0, 0),
+        (1, 1, 1),
+        // (2, 2, 2) - within bounds but outside of triangle
+        (2, 3, 2),
+        // (3, 2, 2), (3, 3, 2) - within triangle but outside of bounds
+    ]
+    .iter()
+    .map(|&(x, y, z)| TileCoord::of_xyz(x, y, z))
+    .collect();
+    expected.sort();
+    assert_eq!(expected, result.tiles.keys().copied().collect::<Vec<_>>());
+}
+
+#[test]
 fn test_simple_polygon() {
     for strategy in [
         SimplifyMethod::RetainImportantPoints,
