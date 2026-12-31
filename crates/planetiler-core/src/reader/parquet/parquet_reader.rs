@@ -1246,4 +1246,25 @@ mod tests {
         assert_eq!("building", reader.get_layer_name(&Path::new("theme=buildings").join("type=building").join("x")));
         assert_eq!(DEFAULT_LAYER, reader.get_layer_name(Path::new("x")));
     }
+
+    #[test]
+    fn test_read_percent_comes_from_blocks_when_filtered_to_bounds() {
+        // the bounds filter leaves the number of features to read unknown until they have all been read
+        let mut config = PlanetilerConfig::defaults();
+        config.bounds = Bounds::new(Some(crate::geo::envelope::Envelope::new(-71.1, -71.0, 42.3, 42.4)));
+        let config = Arc::new(config);
+        let profile: Arc<dyn Profile> = Arc::new(crate::profile::NullProfile);
+        let stats: StatsRef = InMemoryStats::arc();
+        let order = crate::geo::tile_order::TileOrder::Tms;
+        let group = Arc::new(FeatureGroup::new_in_memory(order, profile.clone(), config.clone(), stats.clone()));
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/resources/parquet/boston.parquet");
+        let reader = ParquetReader::new("source", stats.clone());
+        let source = reader.source(move || Ok(vec![path.clone()]), Done::completed(), &config, &profile);
+        let progress = source.progress().clone();
+
+        process_sources("source", vec![Arc::new(source)], vec![], &group, &config, &profile, &stats).unwrap();
+
+        assert_eq!(3, progress.features_read());
+        assert_eq!(Some(1.0), progress.fraction_read());
+    }
 }

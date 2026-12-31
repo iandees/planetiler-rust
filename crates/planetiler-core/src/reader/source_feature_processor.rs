@@ -935,4 +935,41 @@ mod tests {
         // the source name is shared, not copied
         assert!(std::ptr::eq(source.as_ptr(), feature.source().unwrap().as_ptr()));
     }
+
+    fn points_source(name: &str, count: i64, ready: Done) -> Arc<dyn SourceReader> {
+        Arc::new(FileSource::new(
+            name,
+            || Ok(vec![PathBuf::from("a")]),
+            move |_: &Path| Ok(TestReader { n: count, x: 0.0 }),
+            ready,
+            Envelope::new(-180.0, 180.0, -90.0, 90.0),
+        ))
+    }
+
+    fn run_sources(sources: Vec<Arc<dyn SourceReader>>) -> anyhow::Result<()> {
+        let config = Arc::new(config(false));
+        let profile: Arc<dyn Profile> = Arc::new(NullProfile);
+        let stats: StatsRef = InMemoryStats::arc();
+        let order = crate::geo::tile_order::TileOrder::Tms;
+        let group = Arc::new(FeatureGroup::new_in_memory(order, profile.clone(), config.clone(), stats.clone()));
+        process_sources("sources", sources, vec![], &group, &config, &profile, &stats)
+    }
+
+    #[test]
+    fn test_counts_what_each_source_read() {
+        let a = points_source("a", 2, Done::completed());
+        let b = points_source("b", 30, Done::completed());
+        run_sources(vec![a.clone(), b.clone()]).unwrap();
+        assert_eq!((2, 30), (a.progress().features_read(), b.progress().features_read()));
+        assert_eq!(Some(1.0), b.progress().fraction_read());
+    }
+
+    #[test]
+    fn test_rethrows_download_failure() {
+        let failed = Done::new();
+        failed.fail(anyhow::anyhow!("download failed"));
+        let sources = vec![points_source("ready", 1, Done::completed()), points_source("failed", 1, failed)];
+        let error = format!("{:#}", run_sources(sources).unwrap_err());
+        assert!(error.ends_with("download failed"), "{error}");
+    }
 }

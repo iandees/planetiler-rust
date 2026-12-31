@@ -735,13 +735,16 @@ fn test_planetiler_runner_remote_parquet() {
 
 #[test]
 fn test_overture_files_listed_for_bounds_from_osm_file() {
-    for (mode, download_osm) in [
-        ("full", false),
-        ("cached", false),
-        ("streaming", false),
-        ("full", true),
-        ("cached", true),
-        ("streaming", true),
+    for (mode, download_osm, ranges) in [
+        ("full", false, true),
+        ("cached", false, true),
+        ("streaming", false, true),
+        ("full", true, true),
+        ("cached", true, true),
+        ("streaming", true, true),
+        // the bounds come from the header of the downloaded file when the server can't send just the start of it
+        ("full", true, false),
+        ("streaming", true, false),
     ] {
         let temp = tempfile::tempdir().unwrap();
         let local_osm = resource("monaco-latest.osm.pbf");
@@ -751,6 +754,9 @@ fn test_overture_files_listed_for_bounds_from_osm_file() {
         let lookups = Arc::new(Mutex::new(vec![]));
         let downloader = stub_downloader();
         downloader.put(osm_url, &std::fs::read(&local_osm).unwrap());
+        if !ranges {
+            downloader.ignore_ranges();
+        }
 
         let mut planetiler = Planetiler::create(Arguments::from_args(&[
             format!("--tmpdir={}", temp.path().join("data").display()),
@@ -1024,4 +1030,151 @@ fn test_shapefile_source_from_several_urls_fails_on_zip_without_those_shapefiles
         ),
         error.to_string()
     );
+}
+
+/// Files that `run_sources_from_every_reader` reads: the path under `sources` (also the URL under `http://host/`) and
+/// the test resource it is a copy of.
+const SOURCE_FILES: &[(&str, &str)] = &[
+    ("shapefile.zip", "shapefile.zip"),
+    ("featurecollection.geojson", "featurecollection.geojson"),
+    ("monaco.osm.pbf", "monaco-latest.osm.pbf"),
+    ("geopackage.gpkg.zip", "geopackage.gpkg.zip"),
+    ("boston.parquet", "parquet/boston.parquet"),
+    ("overture/theme=buildings/type=building/boston.parquet", "parquet/boston.parquet"),
+];
+
+/// Runs a source of each type, with OSM in between so there are two groups of sources read together.
+fn run_sources_from_every_reader(temp: &Path, output: &str, together: bool, args: &[&str]) -> PathBuf {
+    let sources = temp.join("sources");
+    let downloader = stub_downloader();
+    for (name, file) in SOURCE_FILES {
+        downloader.put(&format!("http://host/{name}"), &std::fs::read(resource(file)).unwrap());
+    }
+    let mut all_args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    // the parquet files are around Boston, far from Monaco
+    all_args.extend([tmpdir_arg(temp), "--bounds=world".to_string()]);
+    let path = temp.join(output);
+    let mut planetiler = Planetiler::create(Arguments::from_args(&all_args)).unwrap();
+    if together {
+        planetiler.read_sources_together();
+    }
+    let overture = OvertureStac::with_lookup(Arc::new(|_catalog, _theme, _type, _bounds| {
+        Ok(vec!["http://host/overture/theme=buildings/type=building/boston.parquet".to_string()])
+    }));
+    let url = |name: &str| format!("http://host/{name}");
+    planetiler
+        .set_downloader(downloader.downloader())
+        .set_overture_stac(overture)
+        .set_profile(FnProfile(|source, features| {
+            let name = source.source().map(|s| s.to_string()).unwrap_or_default();
+            if name != "osm" || source.has_tag("name") {
+                features.centroid("features").set_zoom_range(14, 14).set_attr("source", name);
+            }
+        }))
+        .add_shapefile_source_with_url("shapefile", sources.join("shapefile.zip"), Some(&url("shapefile.zip")))
+        .unwrap()
+        .add_geojson_source(
+            "geojson",
+            sources.join("featurecollection.geojson"),
+            Some(&url("featurecollection.geojson")),
+        )
+        .unwrap()
+        .add_osm_source_with_url("osm", sources.join("monaco.osm.pbf"), Some(&url("monaco.osm.pbf")))
+        .unwrap()
+        .add_geopackage_source(
+            None,
+            "geopackage",
+            sources.join("geopackage.gpkg.zip"),
+            Some(&url("geopackage.gpkg.zip")),
+        )
+        .unwrap()
+        .add_parquet_source_from_url("parquet", sources.join("boston.parquet"), &url("boston.parquet"))
+        .unwrap()
+        .add_overture_source("overture", "buildings", "building", sources.join("overture"))
+        .unwrap()
+        .set_output(&path)
+        .unwrap();
+    planetiler.run().unwrap();
+    path
+}
+
+#[test]
+fn test_sources_read_together_while_downloading_give_same_output() {
+    for mode in ["full", "cached", "streaming"] {
+        let temp = tempfile::tempdir().unwrap();
+        let download = format!("--download={mode}");
+        let actual = run_sources_from_every_reader(temp.path(), "actual.mbtiles", true, &[&download]);
+        // the way each source used to get read, one at a time from local files
+        let sources = temp.path().join("sources");
+        std::fs::remove_dir_all(&sources).unwrap();
+        for (name, file) in SOURCE_FILES {
+            std::fs::create_dir_all(sources.join(name).parent().unwrap()).unwrap();
+            std::fs::copy(resource(file), sources.join(name)).unwrap();
+        }
+        let expected = run_sources_from_every_reader(temp.path(), "expected.mbtiles", false, &[]);
+
+        let tiles = mbtiles_tiles(&expected);
+        let read: std::collections::BTreeSet<String> =
+            tiles.values().flatten().map(|feature| str_attr(feature, "source")).collect();
+        let all = ["geojson", "geopackage", "osm", "overture", "parquet", "shapefile"];
+        assert_eq!(all.map(String::from).to_vec(), read.into_iter().collect::<Vec<_>>(), "{mode}");
+        assert_eq!(tiles, mbtiles_tiles(&actual), "{mode}");
+    }
+}
+
+/// Records when features of each source are processed and when each source is finished.
+struct EventProfile(Arc<Mutex<Vec<String>>>);
+
+impl Profile for EventProfile {
+    fn process_feature(&self, source: &dyn SourceFeature, _features: &mut FeatureCollector<'_>) {
+        self.0.lock().push(format!("process {}", source.source().unwrap_or_default()));
+    }
+
+    fn finish(
+        &self,
+        source_name: &str,
+        _factory: &planetiler_core::feature_collector::Factory,
+        _next: &mut planetiler_core::profile::FeatureConsumer<'_>,
+    ) {
+        self.0.lock().push(format!("finish {source_name}"));
+    }
+}
+
+#[test]
+fn test_read_sources_together_and_wait_for_previous_sources() {
+    for (together, wait, sequential) in
+        [(false, false, false), (true, false, false), (true, true, false), (true, false, true)]
+    {
+        let temp = tempfile::tempdir().unwrap();
+        let events = Arc::new(Mutex::new(vec![]));
+        let geojson = resource("featurecollection.geojson");
+        let mut args = vec![tmpdir_arg(temp.path())];
+        if sequential {
+            args.push("--read-sources-sequentially".to_string());
+        }
+        let mut planetiler = Planetiler::create(Arguments::from_args(&args)).unwrap();
+        planetiler.set_profile(EventProfile(events.clone())).add_geojson_source("a", &geojson, None).unwrap();
+        if together {
+            planetiler.read_sources_together();
+        }
+        if wait {
+            planetiler.wait_for_previous_sources();
+        }
+        planetiler
+            .add_geojson_source("b", &geojson, None)
+            .unwrap()
+            .set_output(temp.path().join("output.mbtiles"))
+            .unwrap();
+        planetiler.run().unwrap();
+
+        let events = events.lock();
+        let position = |event: &str| events.iter().position(|e| e == event).unwrap();
+        let last_b = events.iter().rposition(|e| e == "process b").unwrap();
+        if together && !wait && !sequential {
+            // read together with b, so a finishes after b has been processed
+            assert!(position("finish a") > last_b, "{events:?}");
+        } else {
+            assert!(position("finish a") < position("process b"), "{events:?}");
+        }
+    }
 }
