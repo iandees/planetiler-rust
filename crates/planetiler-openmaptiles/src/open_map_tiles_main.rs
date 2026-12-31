@@ -67,6 +67,8 @@ pub fn configure(arguments: &Arguments) -> anyhow::Result<Planetiler> {
             let translations = p.translations();
             Ok(Arc::new(create_profile(translations, p.config().clone(), p.stats().clone())))
         })
+        // read small sources together in a shared pool of workers before OSM starts
+        .read_sources_together()
         // override any of these with arguments: --osm_path=... or --osm_url=...
         // or OSM_PATH=... OSM_URL=... environmental argument
         // or osm_path=... osm_url=... in a config file
