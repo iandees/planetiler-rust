@@ -734,6 +734,29 @@ fn test_override_argument() {
 }
 
 #[test]
+fn test_argument_in_feature_filter() {
+    for (filter, expected) in [
+        ("include_when: '${ args.with_water }'", 1),
+        ("include_when: '${ !args.with_water }'", 0),
+        ("exclude_when: '${ args.with_water }'", 0),
+        ("include_when: '${ args.with_water && feature.tags.natural == \"water\" }'", 1),
+    ] {
+        let config = format!(
+            "{OSM_SOURCE}args:
+  with_water: true
+layers:
+- id: testLayer
+  features:
+  - source: osm
+    geometry: point
+    {filter}
+"
+        );
+        test_point(&config, tags! {"natural" => "water"}, |_| {}, expected);
+    }
+}
+
+#[test]
 fn test_define_argument() {
     let mut harness = Harness::with_args(Arguments::of_pairs([
         ("custom_overridden_arg", "test2"),
