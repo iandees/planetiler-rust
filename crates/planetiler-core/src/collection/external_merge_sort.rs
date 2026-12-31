@@ -188,7 +188,7 @@ impl ExternalMergeSort {
         if reuse_existing {
             info!("Reusing merge sort feature map directory at {}", dir.display());
         } else {
-            info!(
+            tracing::debug!(
                 "Using merge sort feature map, chunk size={}mb max workers={}",
                 chunk_size_limit / 1_000_000,
                 workers
@@ -813,7 +813,7 @@ impl FeatureSort for ExternalMergeSort {
         // we may end up with many small chunks because each thread-local writer starts a new one so group together
         // smaller chunks that can be sorted together in-memory to minimize the number of chunks readers deal with
         let groups = bin_pack(chunks, self.chunk_size_limit);
-        info!("Grouped {num_chunks} chunks into {}", groups.len());
+        tracing::debug!("Grouped {num_chunks} chunks into {}", groups.len());
 
         let read_sem = Semaphore::new(self.reader_limit);
         let write_sem = Semaphore::new(self.writer_limit);
@@ -893,7 +893,7 @@ impl FeatureSort for ExternalMergeSort {
         *self.chunks.get_mut() = sorted_chunks;
         self.sorted = true;
         timer.stop();
-        info!(
+        tracing::debug!(
             "read:{:.2}s write:{:.2}s sort:{:.2}s (summed over threads)",
             Duration::from_nanos(timing.reading.load(Ordering::Relaxed)).as_secs_f64(),
             Duration::from_nanos(timing.writing.load(Ordering::Relaxed)).as_secs_f64(),

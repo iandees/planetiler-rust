@@ -18,6 +18,11 @@ use tracing_subscriber::field::RecordFields;
 use tracing_subscriber::fmt::FormatFields;
 use tracing_subscriber::fmt::format::Writer;
 
+/// Log target for lines shown without the time and stage, like the closing lines of a run.
+pub const UNTIMED: &str = "planetiler::untimed";
+/// Log target for the line saying where the output went, shown even with `--quiet`.
+pub const RESULT: &str = "planetiler::result";
+
 thread_local! {
     static STAGE: RefCell<Option<String>> = const { RefCell::new(None) };
 }

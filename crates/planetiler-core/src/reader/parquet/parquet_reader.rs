@@ -392,7 +392,7 @@ impl ParquetReader {
         profile: &Arc<dyn Profile>,
     ) -> Result<()> {
         if !profile.cares_about_source(&self.source_name) {
-            info!("Skipping {} because the profile does not use it", self.source_name);
+            tracing::debug!("Skipping {} because the profile does not use it", self.source_name);
             return Ok(());
         }
         let (name, stats) = (self.source_name.clone(), self.stats.clone());

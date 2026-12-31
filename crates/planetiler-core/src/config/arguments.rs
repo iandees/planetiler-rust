@@ -642,7 +642,7 @@ impl Arguments {
     pub fn get_stats(&self) -> anyhow::Result<StatsRef> {
         match self.get_arg("pushgateway").filter(|p| !p.trim().is_empty()) {
             Some(prometheus) => {
-                tracing::info!("argument: stats=use prometheus push gateway stats");
+                tracing::debug!("argument: stats=use prometheus push gateway stats");
                 let job = self.get_string("pushgateway.job", "prometheus pushgateway job ID", "planetiler");
                 let interval = self.get_duration(
                     "pushgateway.interval",
@@ -652,7 +652,7 @@ impl Arguments {
                 crate::stats::stats::prometheus_push_gateway(&prometheus, &job, interval)
             }
             None => {
-                tracing::info!("argument: stats=use in-memory stats");
+                tracing::debug!("argument: stats=use in-memory stats");
                 Ok(crate::stats::stats::in_memory())
             }
         }

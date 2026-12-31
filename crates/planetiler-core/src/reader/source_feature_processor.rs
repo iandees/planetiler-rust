@@ -215,6 +215,10 @@ pub fn process_sources(
     stats: &StatsRef,
 ) -> anyhow::Result<()> {
     let timer = stats.start_stage(stage_name);
+    if sources.len() > 1 {
+        let names: Vec<&str> = sources.iter().map(|source| &**source.progress().name()).collect();
+        tracing::info!("Running in parallel: {}", names.join(", "));
+    }
     let result = run_sources(stage_name, &sources, also_running, writer, config, profile, stats);
     let mut closed = Ok(());
     for source in &sources {
@@ -459,7 +463,7 @@ where
         profile: &Arc<dyn Profile>,
     ) -> anyhow::Result<()> {
         if !profile.cares_about_source(&self.source_name) {
-            info!("Skipping {} because the profile does not use it", self.source_name);
+            tracing::debug!("Skipping {} because the profile does not use it", self.source_name);
             return Ok(());
         }
         let factory = self.reader_factory.clone();

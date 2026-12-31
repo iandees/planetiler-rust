@@ -84,6 +84,7 @@ use crate::util::disk_space_advice::{self, Disk, DiskSpaceAdvice};
 use crate::util::file_utils::{self, DiskBacked};
 use crate::util::format;
 use crate::util::log_util;
+use crate::util::log_util::{RESULT, UNTIMED};
 use crate::util::overture_stac::OvertureStac;
 use crate::util::resource_usage::ResourceUsage;
 use crate::util::translations::{TranslationProvider, Translations};
@@ -382,6 +383,8 @@ pub struct Planetiler {
     output: Option<TileArchiveConfig>,
     overwrite: bool,
     ran: bool,
+    /// Printed at the end of a run.
+    acknowledgments: Option<String>,
     /// True once every source has been read.
     sources_read: bool,
     default_languages: Vec<String>,
@@ -402,6 +405,7 @@ impl Planetiler {
         let stats = arguments.get_stats()?;
         let overall_timer = stats.start_stage_quietly("overall");
         let config = PlanetilerConfig::from(&arguments)?;
+        stats.timers().set_log_interval(config.log_interval);
         if let Some(color) = config.color {
             ansi_colors::set_use_colors(color);
         }
@@ -465,6 +469,7 @@ impl Planetiler {
             output: None,
             overwrite: false,
             ran: false,
+            acknowledgments: None,
             sources_read: false,
             default_languages: DEFAULT_LANGUAGES.iter().map(|s| s.to_string()).collect(),
             translations: None,
@@ -1504,10 +1509,18 @@ impl Planetiler {
     fn run_stages(&mut self) -> anyhow::Result<()> {
         let show_version = self.arguments.get_boolean("version", "show version then exit", false);
         let build_info = BuildInfo::get();
-        tracing::info!("Planetiler build git hash: {}", build_info.githash.as_deref().unwrap_or("null"));
-        tracing::info!("Planetiler build version: {}", build_info.version.as_deref().unwrap_or("null"));
-        tracing::info!("Planetiler build timestamp: {}", build_info.build_time_string().as_deref().unwrap_or("null"));
+        let version = build_info.version.as_deref().unwrap_or("unknown");
+        tracing::debug!(
+            "Planetiler {version}, git {}, built {}, {} {}, {} threads, {} of memory",
+            build_info.githash.as_deref().unwrap_or("unknown"),
+            build_info.build_time_string().as_deref().unwrap_or("unknown"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            self.config.threads,
+            format::storage(process_info::get_max_memory_bytes(), false),
+        );
         if show_version {
+            tracing::info!("Planetiler {version}");
             return Ok(());
         }
         if !self.argument_errors.is_empty() {
@@ -1597,30 +1610,32 @@ impl Planetiler {
             && source_info_path.exists();
         let reuse_existing_feature_db = config.reuse_feature_db && has_reusable_feature_db;
 
-        tracing::info!("Building {} profile into {} in these phases:", profile.name(), output.uri);
+        tracing::info!("Planetiler {version}, {} profile", profile.name());
+        tracing::info!("Building {}", output.uri);
+        tracing::debug!("Phases:");
         if !self.to_download.is_empty() {
             let mut ids: Vec<&str> = self.to_download.iter().map(|d| d.id.as_str()).collect();
             ids.dedup();
-            tracing::info!("  download: Download sources {ids:?}");
+            tracing::debug!("  download: Download sources {ids:?}");
         }
         if !self.only_download_sources && self.fetch_wikidata {
-            tracing::info!("  wikidata: Fetch translations from wikidata query service");
+            tracing::debug!("  wikidata: Fetch translations from wikidata query service");
         }
         if !self.only_download_sources && !self.only_fetch_wikidata {
             if reuse_existing_feature_db {
-                tracing::info!(
+                tracing::debug!(
                     "  reuse: Reusing existing feature DB at {} (skipping source reading stages)",
                     self.feature_db_path.display()
                 );
             } else {
                 for stage in &self.stages {
                     for details in &stage.details {
-                        tracing::info!("  {details}");
+                        tracing::debug!("  {details}");
                     }
                 }
-                tracing::info!("  sort: Sort rendered features by tile ID");
+                tracing::debug!("  sort: Sort rendered features by tile ID");
             }
-            tracing::info!("  archive: Encode each tile and write to {}", output.uri);
+            tracing::debug!("  archive: Encode each tile and write to {}", output.uri);
         }
 
         if reuse_existing_feature_db {
@@ -1761,7 +1776,7 @@ impl Planetiler {
             feature_group =
                 Arc::into_inner(group).ok_or_else(|| anyhow!("feature group still in use after reading sources"))?;
 
-            tracing::info!("Deleting node.db to make room for output file");
+            tracing::debug!("Deleting node.db to make room for output file");
             profile.release();
             for input_path in &self.input_paths {
                 if input_path.free_after_reading {
@@ -1804,10 +1819,39 @@ impl Planetiler {
         if let Some(timer) = self.overall_timer.take() {
             timer.stop();
         }
-        tracing::info!("FINISHED!");
         self.stats.print_summary();
+        self.print_closing_lines(&output);
         self.stats.close();
         Ok(())
+    }
+
+    /// Credits, where to get help, and where the output went.
+    fn print_closing_lines(&self, output: &TileArchiveConfig) {
+        if let Some(acknowledgments) = &self.acknowledgments {
+            tracing::info!(target: UNTIMED, "\n{acknowledgments}");
+        }
+        tracing::info!(target: UNTIMED, "\nQuestions or issues: https://github.com/iandees/planetiler-rust");
+        tracing::info!(target: UNTIMED, "Support planetiler development: https://github.com/sponsors/onthegomap");
+        if let Some(path) = output.get_local_path() {
+            let size = if path.is_file() {
+                format!(" ({})", format::storage(file_utils::size_or_zero(&path), false))
+            } else {
+                String::new()
+            };
+            let view = if output.format == crate::archive::tile_archive_config::Format::Pmtiles {
+                ". View it on https://pmtiles.io"
+            } else {
+                ""
+            };
+            // shown with --quiet too
+            tracing::warn!(target: RESULT, "Wrote {}{size}{view}", path.display());
+        }
+    }
+
+    /// Sets the credits to print at the end of a run, for example for the data sources a profile uses.
+    pub fn set_acknowledgments(&mut self, acknowledgments: &str) -> &mut Self {
+        self.acknowledgments = Some(acknowledgments.to_string());
+        self
     }
 
     fn disk_space_advice(&self, output: &TileArchiveConfig) -> DiskSpaceAdvice {
@@ -2270,7 +2314,7 @@ fn unzipped_sibling(path: &Path) -> PathBuf {
 
 fn log_unused(name: &str) {
     log_util::set_stage(name);
-    tracing::info!("Skipping since profile does not use it");
+    tracing::debug!("Skipping since profile does not use it");
     log_util::clear_stage();
 }
 

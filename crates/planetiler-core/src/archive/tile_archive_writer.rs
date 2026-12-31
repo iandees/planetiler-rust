@@ -560,8 +560,8 @@ impl<'a> ArchiveWriter<'a> {
                     // "zoom-progress"-logging
                     if first_tile_writer {
                         match &time {
-                            None => tracing::info!("Starting z{z}"),
-                            Some(t) => tracing::info!("Finished z{current_z} in {}, now starting z{z}", t.stop()),
+                            None => tracing::debug!("Starting z{z}"),
+                            Some(t) => tracing::debug!("Finished z{current_z} in {}, now starting z{z}", t.stop()),
                         }
                     }
                     time = Some(Timer::start());
@@ -581,7 +581,7 @@ impl<'a> ArchiveWriter<'a> {
         tile_writer.print_stats();
         tile_writer.close()?;
         if let Some(t) = time {
-            tracing::info!("Finished z{current_z} in {}", t.stop());
+            tracing::debug!("Finished z{current_z} in {}", t.stop());
         }
         Ok(())
     }

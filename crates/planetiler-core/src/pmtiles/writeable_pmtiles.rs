@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use tracing::{error, info};
+use tracing::{debug, error};
 
 use crate::archive::tile_archive_metadata::{self as md, TileArchiveMetadata};
 use crate::archive::tile_compression::TileCompression;
@@ -93,7 +93,7 @@ fn make_directories_with_leaves(
     leaf_size: usize,
     attempt_num: usize,
 ) -> io::Result<Directories> {
-    info!("Building directories with {leaf_size} entries per leaf, attempt {attempt_num}...");
+    debug!("Building directories with {leaf_size} entries per leaf, attempt {attempt_num}...");
     let mut root_entries = Vec::new();
     let mut leaves = Vec::new();
     let mut num_leaves = 0;
@@ -104,7 +104,7 @@ fn make_directories_with_leaves(
         leaves.extend_from_slice(&leaf_bytes);
     }
     let root = gzip(&pmtiles::directory_to_bytes(&root_entries))?;
-    info!("Built directories with {} leaves, {}B root directory", root_entries.len(), root.len());
+    debug!("Built directories with {} leaves, {}B root directory", root_entries.len(), root.len());
     Ok(Directories { root, leaves, num_leaves, leaf_size, num_attempts: attempt_num })
 }
 
@@ -175,9 +175,9 @@ impl WriteablePmtiles {
         let mut guard = self.state.lock();
         let state = &mut *guard;
         if !state.is_clustered {
-            info!("Tile data was not written in order, sorting entries...");
+            debug!("Tile data was not written in order, sorting entries...");
             state.entries.sort();
-            info!("Done sorting.");
+            debug!("Done sorting.");
         }
         let directories = make_directories(&state.entries)?;
         // use a sorted map to ensure consistent output between runs
@@ -245,28 +245,28 @@ impl WriteablePmtiles {
             center_lat_e7: e7(center.y),
         };
 
-        info!("Writing metadata and leaf directories...");
+        debug!("Writing metadata and leaf directories...");
         state.out.write_all(&json_bytes)?;
         state.out.write_all(&directories.leaves)?;
 
-        info!("Writing header...");
+        debug!("Writing header...");
         state.out.seek(SeekFrom::Start(0))?;
         state.out.write_all(&header.to_bytes())?;
         state.out.write_all(&directories.root)?;
         state.out.flush()?;
 
-        info!("# addressed tiles: {}", state.num_addressed_tiles);
-        info!("# of tile entries: {}", state.entries.len());
-        info!("# of tile contents: {num_tile_contents}");
-        info!("Root directory: {}B", directories.root.len());
-        info!("# leaves: {}", directories.num_leaves);
+        debug!("# addressed tiles: {}", state.num_addressed_tiles);
+        debug!("# of tile entries: {}", state.entries.len());
+        debug!("# of tile contents: {num_tile_contents}");
+        debug!("Root directory: {}B", directories.root.len());
+        debug!("# leaves: {}", directories.num_leaves);
         if let Some(avg) = directories.leaves.len().checked_div(directories.num_leaves) {
-            info!("Leaf directories: {}B", directories.leaves.len());
-            info!("Avg leaf size: {avg}B");
+            debug!("Leaf directories: {}B", directories.leaves.len());
+            debug!("Avg leaf size: {avg}B");
         }
         let total = directories.root.len() + directories.leaves.len();
-        info!("Total dir bytes: {total}B");
-        info!("Average bytes per addressed tile: {}", total as f64 / state.num_addressed_tiles as f64);
+        debug!("Total dir bytes: {total}B");
+        debug!("Average bytes per addressed tile: {}", total as f64 / state.num_addressed_tiles as f64);
         Ok(())
     }
 }
