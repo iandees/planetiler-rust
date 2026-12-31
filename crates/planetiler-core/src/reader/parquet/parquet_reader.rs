@@ -48,8 +48,8 @@ use crate::util::downloader::Downloader;
 use crate::util::format;
 use crate::util::request_planner::Plan;
 use crate::value::{Tags, Value};
-use crate::worker::distributor::Distributor;
 use crate::worker::Done;
+use crate::worker::distributor::Distributor;
 use crate::worker::worker_pipeline::{Builder, WorkerPipeline};
 
 pub const DEFAULT_LAYER: &str = "features";
@@ -438,25 +438,18 @@ impl ParquetReader {
     {
         let process_threads = config.feature_process_threads.max(1);
         let distributor = self.new_distributor();
-        self.run(
-            source_paths,
-            config,
-            cares_about,
-            &|path| range_file::open_local(path),
-            false,
-            |builder, progress| {
-                builder.sink_to("process", process_threads, move |prev| {
-                    let mut process = processor_factory();
-                    progress.process_blocks(prev, distributor.as_ref(), &mut |feature| {
-                        let id = feature.id();
-                        if let Err(e) = process(feature) {
-                            error!("Error processing parquet feature {id}: {e:#}");
-                        }
-                        Ok(())
-                    })
+        self.run(source_paths, config, cares_about, &|path| range_file::open_local(path), false, |builder, progress| {
+            builder.sink_to("process", process_threads, move |prev| {
+                let mut process = processor_factory();
+                progress.process_blocks(prev, distributor.as_ref(), &mut |feature| {
+                    let id = feature.id();
+                    if let Err(e) = process(feature) {
+                        error!("Error processing parquet feature {id}: {e:#}");
+                    }
+                    Ok(())
                 })
-            },
-        )
+            })
+        })
     }
 
     /// Opens the input files, starts the pipeline that `build` creates from the blocks of every file, and logs

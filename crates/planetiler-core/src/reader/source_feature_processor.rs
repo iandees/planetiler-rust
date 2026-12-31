@@ -35,8 +35,8 @@ use crate::stats::stats::StatsRef;
 use crate::util::completable_futures::in_completion_order;
 use crate::util::file_utils::DiskBacked;
 use crate::util::log_util;
-use crate::worker::distributor::Distributor;
 use crate::worker::Done;
+use crate::worker::distributor::Distributor;
 use crate::worker::work_queue::WorkQueueReader;
 use crate::worker::worker_pipeline::{Builder, WorkerPipeline};
 
@@ -244,10 +244,8 @@ fn run_sources(
     let process_threads = config.feature_process_threads.max(1);
     let capacity = sources.iter().map(|s| s.queue_capacity(process_threads)).min().unwrap_or(process_threads);
     // lets finished workers divvy up any remaining work from busy ones
-    let distributor: Option<Distributor<Work>> = sources
-        .iter()
-        .all(|s| s.load_balancing())
-        .then(|| Distributor::create_with_capacity(DISTRIBUTOR_CAPACITY));
+    let distributor: Option<Distributor<Work>> =
+        sources.iter().all(|s| s.load_balancing()).then(|| Distributor::create_with_capacity(DISTRIBUTOR_CAPACITY));
     let sources_read = Arc::new(AtomicU64::new(0));
 
     let (waiting, reading, read) = (sources.to_vec(), sources.to_vec(), sources_read.clone());
@@ -272,73 +270,72 @@ fn run_sources(
     let progress: Vec<Arc<SourceProgress>> = sources.iter().map(|s| s.progress().clone()).collect();
     let by_thread = progress.clone();
     let bounds: Envelope = config.bounds.lat_lon();
-    let pipeline =
-        process_and_write_with_profile(builder, writer, config, profile, stats, move |prev, process| {
-            // get the thread-local counters once when the thread starts to avoid contention
-            let features: Vec<ThreadCounter> = by_thread.iter().map(|p| p.features.counter_for_thread()).collect();
-            let blocks: Vec<ThreadCounter> = by_thread.iter().map(|p| p.blocks.counter_for_thread()).collect();
-            let error = RefCell::new(None);
-            let consume = |work: Work| {
-                if error.borrow().is_some() {
-                    return;
-                }
-                let counter = &features[work.source];
-                let result = match work.chunk {
-                    Chunk::Features(batch) => batch.into_iter().try_for_each(|feature| {
-                        counter.inc();
-                        if Envelope::of_geometry(&feature.geometry).intersects(&bounds) {
-                            process(&feature.into_simple_feature(by_thread[work.source].name()))?;
-                        }
-                        Ok(())
-                    }),
-                    Chunk::Rows(rows) => rows.read(&mut |feature| {
-                        let result = process(&feature);
-                        counter.inc();
-                        result
-                    }),
-                };
-                if let Err(e) = result {
-                    *error.borrow_mut() = Some(e);
-                }
-            };
-            // stops reading a block after an error; the error itself stays in `error` (so later work is skipped)
-            let check = || {
-                if error.borrow().is_some() { Err(anyhow::anyhow!("processing a feature failed")) } else { Ok(()) }
-            };
-            let mut read_all = |accept: &mut dyn FnMut(Work)| -> anyhow::Result<()> {
-                for (source, batch) in &mut *prev {
-                    match batch {
-                        FeatureBatch::Features(batch) => accept(Work { source, chunk: Chunk::Features(batch) }),
-                        FeatureBatch::Block(block) => {
-                            block.read_chunks(CHUNK_ROWS, &mut |rows| {
-                                accept(Work { source, chunk: Chunk::Rows(rows) });
-                                check()
-                            })?;
-                            blocks[source].inc();
-                        }
-                    }
-                    check()?;
-                }
-                Ok(())
-            };
-            let result = match &distributor {
-                None => {
-                    let mut consume = consume;
-                    read_all(&mut consume)
-                }
-                Some(distributor) => {
-                    let mut consumer = distributor.for_thread(consume);
-                    let result = read_all(&mut |work| consumer.accept(work));
-                    // do work for other threads that are still processing blocks (or discard it after an error)
-                    consumer.close();
-                    result
-                }
-            };
-            match error.into_inner() {
-                Some(e) => Err(e),
-                None => result,
+    let pipeline = process_and_write_with_profile(builder, writer, config, profile, stats, move |prev, process| {
+        // get the thread-local counters once when the thread starts to avoid contention
+        let features: Vec<ThreadCounter> = by_thread.iter().map(|p| p.features.counter_for_thread()).collect();
+        let blocks: Vec<ThreadCounter> = by_thread.iter().map(|p| p.blocks.counter_for_thread()).collect();
+        let error = RefCell::new(None);
+        let consume = |work: Work| {
+            if error.borrow().is_some() {
+                return;
             }
-        });
+            let counter = &features[work.source];
+            let result = match work.chunk {
+                Chunk::Features(batch) => batch.into_iter().try_for_each(|feature| {
+                    counter.inc();
+                    if Envelope::of_geometry(&feature.geometry).intersects(&bounds) {
+                        process(&feature.into_simple_feature(by_thread[work.source].name()))?;
+                    }
+                    Ok(())
+                }),
+                Chunk::Rows(rows) => rows.read(&mut |feature| {
+                    let result = process(&feature);
+                    counter.inc();
+                    result
+                }),
+            };
+            if let Err(e) = result {
+                *error.borrow_mut() = Some(e);
+            }
+        };
+        // stops reading a block after an error; the error itself stays in `error` (so later work is skipped)
+        let check = || {
+            if error.borrow().is_some() { Err(anyhow::anyhow!("processing a feature failed")) } else { Ok(()) }
+        };
+        let mut read_all = |accept: &mut dyn FnMut(Work)| -> anyhow::Result<()> {
+            for (source, batch) in &mut *prev {
+                match batch {
+                    FeatureBatch::Features(batch) => accept(Work { source, chunk: Chunk::Features(batch) }),
+                    FeatureBatch::Block(block) => {
+                        block.read_chunks(CHUNK_ROWS, &mut |rows| {
+                            accept(Work { source, chunk: Chunk::Rows(rows) });
+                            check()
+                        })?;
+                        blocks[source].inc();
+                    }
+                }
+                check()?;
+            }
+            Ok(())
+        };
+        let result = match &distributor {
+            None => {
+                let mut consume = consume;
+                read_all(&mut consume)
+            }
+            Some(distributor) => {
+                let mut consumer = distributor.for_thread(consume);
+                let result = read_all(&mut |work| consumer.accept(work));
+                // do work for other threads that are still processing blocks (or discard it after an error)
+                consumer.close();
+                result
+            }
+        };
+        match error.into_inner() {
+            Some(e) => Err(e),
+            None => result,
+        }
+    });
 
     let written = writer.clone();
     let mut loggers = ProgressLoggers::create();
@@ -348,9 +345,8 @@ fn run_sources(
         let source = progress[0].clone();
         loggers = loggers.add(move || source.render());
     } else {
-        loggers = loggers.add_percent_counter("sources read", count as i64, move || {
-            sources_read.load(Ordering::Relaxed) as i64
-        });
+        loggers = loggers
+            .add_percent_counter("sources read", count as i64, move || sources_read.load(Ordering::Relaxed) as i64);
         rows.extend(progress.iter().cloned());
     }
     rows.extend(also_running);

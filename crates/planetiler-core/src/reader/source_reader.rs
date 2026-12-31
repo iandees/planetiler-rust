@@ -148,10 +148,8 @@ impl SourceProgress {
             let mut last = self.last.lock();
             let now = Instant::now();
             let seconds = now.duration_since(last.2).as_secs_f64().max(1e-9);
-            let rates = (
-                read.saturating_sub(last.0) as f64 / seconds,
-                downloaded.saturating_sub(last.1) as f64 / seconds,
-            );
+            let rates =
+                (read.saturating_sub(last.0) as f64 / seconds, downloaded.saturating_sub(last.1) as f64 / seconds);
             *last = (read, downloaded, now);
             rates
         };

@@ -32,9 +32,11 @@
 //!   holds it.
 //! - `free_<name>_after_read` inputs are deleted after reading like Java, but are not subtracted from the write-phase
 //!   disk estimate (resource amounts are unsigned).
+//! - Bounds that are read from a `.osm.pbf` are worked out before the sources are opened instead of when the bounds are
+//!   first used.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -55,7 +57,10 @@ use crate::config::planetiler_config::PlanetilerConfig;
 use crate::geo::envelope::Envelope;
 use crate::pmtiles::pmtiles::FileFormatException;
 use crate::profile::Profile;
-use crate::reader::osm::osm_input_file::OsmInputFile;
+use crate::reader::geo_package_reader::GeoPackageReader;
+use crate::reader::geojson::geo_json_reader::GeoJsonReader;
+use crate::reader::natural_earth_reader::NaturalEarthReader;
+use crate::reader::osm::osm_input_file::{FILE_PREFIX_BYTES, OsmInputFile};
 use crate::reader::osm::osm_node_bounds_provider::OsmNodeBoundsProvider;
 use crate::reader::osm::osm_reader::OsmReader;
 use crate::reader::parquet::parquet_input_file::IdGenerator;
@@ -63,13 +68,19 @@ use crate::reader::parquet::parquet_reader::{LayerGenerator, ParquetReader};
 use crate::reader::remote::cached_range_file::CachedRangeFile;
 use crate::reader::remote::download_mode::DownloadMode;
 use crate::reader::shapefile_options::ShapefileOptions;
+use crate::reader::shapefile_reader::ShapefileReader;
+use crate::reader::simple_reader::SimpleReader;
+use crate::reader::source_feature_processor::process_sources;
+use crate::reader::source_reader::{FeatureBatch, FileSource, SourceProgress, SourceReader};
 use crate::stats::process_info;
+use crate::stats::progress_loggers::ProgressLoggers;
 use crate::stats::stats::StatsRef;
 use crate::stats::timers::Finishable;
 use crate::util::build_info::BuildInfo;
-use crate::util::downloader::Downloader;
+use crate::util::downloader::{ByteRange, Download, Downloader};
 use crate::util::file_utils::{self, DiskBacked};
 use crate::util::format;
+use crate::util::log_util;
 use crate::util::overture_stac::OvertureStac;
 use crate::util::resource_usage::ResourceUsage;
 use crate::util::translations::{TranslationProvider, Translations};
@@ -77,6 +88,7 @@ use crate::util::wikidata::{self, WikidataTranslations};
 use crate::util::{ansi_colors, tile_size_stats, top_osm_tiles};
 use crate::validator::java_profile_validator;
 use crate::value::{Tags, Value};
+use crate::worker::Done;
 
 /// The most common OSM languages.
 pub const DEFAULT_LANGUAGES: &[&str] =
@@ -104,22 +116,90 @@ pub type ProfileProvider = Box<dyn FnOnce(&mut Planetiler) -> anyhow::Result<Arc
 struct Stage {
     id: String,
     details: Vec<String>,
-    task: StageTask,
+    kind: StageKind,
 }
 
-/// Looks up the files of a source to download once the map bounds are known.
-type UrlLookup = Box<dyn FnOnce(&PlanetilerConfig) -> anyhow::Result<Vec<(String, PathBuf)>> + Send>;
-
-enum DownloadUrls {
-    Ready(Vec<(String, PathBuf)>),
-    Lazy(UrlLookup),
+enum StageKind {
+    /// A stage that runs on its own after everything before it has finished, like reading OpenStreetMap data.
+    Sequential(StageTask),
+    /// A source that can be read together with the ones next to it after [`Planetiler::read_sources_together`].
+    Source { fetches_while_processing: bool, waits_for_previous: bool, open: SourceOpener },
 }
 
+/// Opens a source once the map bounds are known.
+type SourceOpener = Box<dyn FnOnce(&OpenContext) -> anyhow::Result<Arc<dyn SourceReader>>>;
+
+/// What a [`SourceOpener`] has access to.
+struct OpenContext {
+    config: Arc<PlanetilerConfig>,
+    profile: Arc<dyn Profile>,
+    stats: StatsRef,
+    tmp_dir: PathBuf,
+    downloads: Downloads,
+}
+
+/// A file to download in full before the source `id` reads it.
 struct ToDownload {
     id: String,
-    /// True if listing the files depends on the map bounds, which may come from a `.osm.pbf` that is downloaded first.
-    needs_bounds: bool,
-    urls: DownloadUrls,
+    url: String,
+    path: PathBuf,
+}
+
+/// The downloads started so far, by source.
+#[derive(Clone, Default)]
+struct Downloads(Arc<Mutex<BTreeMap<String, Vec<Download>>>>);
+
+impl Downloads {
+    fn start(&self, downloader: &Downloader, id: &str, files: Vec<(String, PathBuf)>) -> anyhow::Result<()> {
+        if !files.is_empty() {
+            let started = downloader.start_all(id, files)?;
+            self.0.lock().entry(id.to_string()).or_default().extend(started);
+        }
+        Ok(())
+    }
+
+    fn of(&self, id: &str) -> Vec<Download> {
+        self.0.lock().get(id).cloned().unwrap_or_default()
+    }
+
+    fn all(&self) -> Vec<Download> {
+        self.0.lock().values().flatten().cloned().collect()
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.0.lock().contains_key(id)
+    }
+
+    /// Completes when every download started so far for source `id` has finished.
+    fn when_downloaded(&self, id: &str) -> Done {
+        Done::join_all(self.of(id).iter().map(Download::done))
+    }
+}
+
+/// Returns one progress row named `id` that sums up the bytes of `downloads`.
+fn download_progress(id: &str, downloads: Vec<Download>) -> Arc<SourceProgress> {
+    let progress = SourceProgress::new(id);
+    let done = downloads.clone();
+    progress.set_download(
+        move || done.iter().map(Download::bytes_downloaded).sum(),
+        move || downloads.iter().map(Download::bytes_to_fetch).sum(),
+    );
+    progress
+}
+
+/// The sources that have been opened but not read yet; closes them when dropped, like when an earlier stage failed or
+/// nothing reads them.
+#[derive(Default)]
+struct OpenSources(BTreeMap<String, Arc<dyn SourceReader>>);
+
+impl Drop for OpenSources {
+    fn drop(&mut self) {
+        for (name, source) in &self.0 {
+            if let Err(e) = source.close() {
+                tracing::warn!("Error closing source {name}: {e:#}");
+            }
+        }
+    }
 }
 
 /// What reading the sources determined besides features, saved next to the feature DB so a run with
@@ -196,6 +276,57 @@ fn with_download_hint(url: Option<&str>, result: anyhow::Result<()>) -> anyhow::
     }
 }
 
+/// Adds where to download a valid file to the error when a parquet source turns out not to be one.
+struct WithDownloadHint {
+    source: Arc<dyn SourceReader>,
+    url: String,
+}
+
+fn with_source_download_hint(url: Option<String>, source: impl SourceReader + 'static) -> Arc<dyn SourceReader> {
+    let source: Arc<dyn SourceReader> = Arc::new(source);
+    match url {
+        Some(url) if url.ends_with(".parquet") => Arc::new(WithDownloadHint { source, url }),
+        _ => source,
+    }
+}
+
+impl SourceReader for WithDownloadHint {
+    fn when_ready(&self) -> Done {
+        let (ready, url) = (Done::new(), self.url.clone());
+        let result = ready.clone();
+        self.source.when_ready().on_complete(move |r| match r {
+            Err(e) if e.0.chain().any(|c| c.is::<FileFormatException>()) => {
+                let hint = format!("{}, download it from {url}", e.0.root_cause());
+                result.fail(FileFormatException(hint).into());
+            }
+            r => {
+                result.complete(r.clone());
+            }
+        });
+        ready
+    }
+
+    fn read(&self, next: &mut dyn FnMut(FeatureBatch)) -> anyhow::Result<()> {
+        with_download_hint(Some(&self.url), self.source.read(next))
+    }
+
+    fn progress(&self) -> &Arc<SourceProgress> {
+        self.source.progress()
+    }
+
+    fn queue_capacity(&self, process_threads: usize) -> usize {
+        self.source.queue_capacity(process_threads)
+    }
+
+    fn load_balancing(&self) -> bool {
+        self.source.load_balancing()
+    }
+
+    fn close(&self) -> anyhow::Result<()> {
+        self.source.close()
+    }
+}
+
 /// A translation provider that can be filled in after [`Translations`] is shared (used for wikidata translations
 /// that are loaded during [`Planetiler::run`]).
 #[derive(Default)]
@@ -216,6 +347,11 @@ fn stage_error(id: &str, e: anyhow::Error) -> anyhow::Error {
 pub struct Planetiler {
     stages: Vec<Stage>,
     to_download: Vec<ToDownload>,
+    downloads: Downloads,
+    read_sources_sequentially: bool,
+    read_sources_together: bool,
+    next_source_waits_for_previous: bool,
+    multi_source_stages: usize,
     /// Metadata read from sources, saved and restored with the feature DB when `reuse_feature_db` is set.
     source_metadata: Arc<Mutex<BTreeMap<String, String>>>,
     input_paths: Vec<InputPath>,
@@ -286,9 +422,19 @@ impl Planetiler {
         let feature_db_path = arguments.file("temp_features", "temp feature db location", tmp_dir.join("feature.db"));
         let parse_node_bounds =
             arguments.get_boolean("osm_parse_node_bounds", "parse bounds from OSM nodes instead of header", false);
+        let read_sources_sequentially = arguments.get_boolean(
+            "read_sources_sequentially",
+            "read each source in its own stage even if the profile reads sources together",
+            false,
+        );
         Ok(Planetiler {
             stages: vec![],
             to_download: vec![],
+            downloads: Downloads::default(),
+            read_sources_sequentially,
+            read_sources_together: false,
+            next_source_waits_for_previous: false,
+            multi_source_stages: 0,
             source_metadata: Arc::default(),
             input_paths: vec![],
             overall_timer: Some(overall_timer),
@@ -330,6 +476,8 @@ impl Planetiler {
     /// Adds a new `.osm.pbf` source that will be processed when [`Planetiler::run`] is called.
     ///
     /// To override the location of the `.osm.pbf` file, set `name_path=newpath.osm.pbf` in the arguments.
+    ///
+    /// OSM sources always run alone, never in parallel with other sources.
     pub fn add_osm_source(&mut self, name: &str, default_path: impl Into<PathBuf>) -> anyhow::Result<&mut Self> {
         self.add_osm_source_with_url(name, default_path, None)
     }
@@ -412,7 +560,7 @@ impl Planetiler {
                 format!("{name}_pass1: Pre-process OpenStreetMap input (store node locations then relation members)"),
                 format!("{name}_pass2: Process OpenStreetMap nodes, ways, then relations"),
             ],
-            task,
+            kind: StageKind::Sequential(task),
         })
     }
 
@@ -437,9 +585,11 @@ impl Planetiler {
     ) -> anyhow::Result<&mut Self> {
         let path = self.get_path(name, "shapefile", default_path.into(), default_url);
         let description = format!("Process features in {}", path.display());
-        self.add_source_stage(name, &description, move |ctx| {
-            let source_paths = find_shapefiles(&path, &options.glob_pattern)?;
-            simple_sources::process_shapefiles(&options, &source_paths, ctx)
+        let source_name = name.to_string();
+        self.add_source(name, &description, false, move |ctx| {
+            let glob = options.glob_pattern.clone();
+            let paths = move || find_shapefiles(&path, &glob);
+            Ok(shapefile_source(&source_name, paths, options, ctx))
         })
     }
 
@@ -515,8 +665,9 @@ impl Planetiler {
                 reads_partial: false,
             });
             let description = format!("Process features in {}", path.display());
-            return self.add_source_stage(name, &description, move |ctx| {
-                simple_sources::process_shapefiles(&options, &shapefiles, ctx)
+            let source_name = name.to_string();
+            return self.add_source(name, &description, false, move |ctx| {
+                Ok(shapefile_source(&source_name, move || Ok(shapefiles.clone()), options, ctx))
             });
         }
 
@@ -537,23 +688,24 @@ impl Planetiler {
             url_to_path.push((url.clone(), file));
         }
         if self.download_sources || refresh {
-            let missing: Vec<(String, PathBuf)> =
-                url_to_path.iter().filter(|(_, file)| !file.exists() || refresh).cloned().collect();
-            if !missing.is_empty() {
-                self.to_download.push(ToDownload {
-                    id: name.to_string(),
-                    urls: DownloadUrls::Ready(missing),
-                    needs_bounds: false,
-                });
+            for (url, file) in &url_to_path {
+                if !file.exists() || refresh {
+                    self.to_download.push(ToDownload { id: name.to_string(), url: url.clone(), path: file.clone() });
+                }
             }
         }
         let description = format!("Process features in {} files in {}", urls.len(), path.display());
-        self.add_source_stage(name, &description, move |ctx| {
-            let mut shapefiles = vec![];
-            for (_, file) in &url_to_path {
-                shapefiles.extend(find_shapefiles(file, &options.glob_pattern)?);
-            }
-            simple_sources::process_shapefiles(&options, &shapefiles, ctx)
+        let source_name = name.to_string();
+        self.add_source(name, &description, false, move |ctx| {
+            let glob = options.glob_pattern.clone();
+            let paths = move || {
+                let mut shapefiles = vec![];
+                for (_, file) in &url_to_path {
+                    shapefiles.extend(find_shapefiles(file, &glob)?);
+                }
+                Ok(shapefiles)
+            };
+            Ok(shapefile_source(&source_name, paths, options, ctx))
         })
     }
 
@@ -628,17 +780,26 @@ impl Planetiler {
         let keep_unzipped = self.get_keep_unzipped(name);
         let projection = projection.map(str::to_string);
         let description = format!("Process features in {}", path.display());
-        self.add_source_stage(name, &description, move |ctx| {
-            let source_paths = if file_utils::has_extension(&path, "zip") {
-                file_utils::walk_path_with_pattern(&path, "*.gpkg")?
-            } else {
-                vec![path.clone()]
+        let source_name = name.to_string();
+        self.add_source(name, &description, false, move |ctx| {
+            let unzip_dir = if keep_unzipped { unzipped_sibling(&path) } else { ctx.tmp_dir.clone() };
+            let paths = move || {
+                let source_paths = if file_utils::has_extension(&path, "zip") {
+                    file_utils::walk_path_with_pattern(&path, "*.gpkg")?
+                } else {
+                    vec![path.clone()]
+                };
+                if source_paths.is_empty() {
+                    bail!("No .gpkg files found in {}", path.display());
+                }
+                Ok(source_paths)
             };
-            if source_paths.is_empty() {
-                bail!("No .gpkg files found in {}", path.display());
-            }
-            let unzip_dir = if keep_unzipped { unzipped_sibling(&path) } else { ctx.tmp_dir.to_path_buf() };
-            simple_sources::process_geopackages(projection.as_deref(), &source_paths, &unzip_dir, keep_unzipped, ctx)
+            let (reader_name, bounds) = (source_name.clone(), ctx.config.bounds.clone());
+            let factory = move |path: &Path| {
+                let projection = projection.as_deref();
+                GeoPackageReader::new(projection, &reader_name, path, &unzip_dir, keep_unzipped, Some(&bounds))
+            };
+            Ok(file_source(&source_name, paths, factory, ctx))
         })
     }
 
@@ -652,7 +813,12 @@ impl Planetiler {
     ) -> anyhow::Result<&mut Self> {
         let path = self.get_path(name, "geojson", default_path.into(), default_url);
         let description = format!("Process features in {}", path.display());
-        self.add_source_stage(name, &description, move |ctx| simple_sources::process_geojson(&[path], ctx))
+        let source_name = name.to_string();
+        self.add_source(name, &description, false, move |ctx| {
+            let reader_name = source_name.clone();
+            let factory = move |path: &Path| Ok(GeoJsonReader::new(&reader_name, path));
+            Ok(file_source(&source_name, move || Ok(vec![path.clone()]), factory, ctx))
+        })
     }
 
     /// Adds a new Natural Earth sqlite file source (the `.sqlite` file or a `.zip` containing it) that will be
@@ -667,9 +833,12 @@ impl Planetiler {
         let path = self.get_path(name, "sqlite db", default_path.into(), default_url);
         let keep_unzipped = self.get_keep_unzipped(name);
         let description = format!("Process features in {}", path.display());
-        self.add_source_stage(name, &description, move |ctx| {
-            let unzip_dir = if keep_unzipped { unzipped_sibling(&path) } else { ctx.tmp_dir.to_path_buf() };
-            simple_sources::process_natural_earth(&path, &unzip_dir, keep_unzipped, ctx)
+        let source_name = name.to_string();
+        self.add_source(name, &description, false, move |ctx| {
+            let unzip_dir = if keep_unzipped { unzipped_sibling(&path) } else { ctx.tmp_dir.clone() };
+            let reader_name = source_name.clone();
+            let factory = move |path: &Path| NaturalEarthReader::new(&reader_name, path, &unzip_dir, keep_unzipped);
+            Ok(file_source(&source_name, move || Ok(vec![path.clone()]), factory, ctx))
         })
     }
 
@@ -689,7 +858,17 @@ impl Planetiler {
         get_layer: Option<LayerGenerator>,
     ) -> anyhow::Result<&mut Self> {
         let resolved = paths.clone();
-        self.add_parquet_source_lazy(name, paths, move || Ok(resolved), hive_partitioning, get_id, get_layer, None)
+        let source_name = name.to_string();
+        self.add_parquet_source_lazy(
+            name,
+            paths,
+            move || Ok(resolved.clone()),
+            hive_partitioning,
+            get_id,
+            get_layer,
+            move |ctx| ctx.downloads.when_downloaded(&source_name),
+            None,
+        )
     }
 
     /// Adds a new [geoparquet](https://github.com/opengeospatial/geoparquet) source that will be processed when
@@ -717,31 +896,30 @@ impl Planetiler {
                 format!("Process features in {} using {} range requests to {url}", source.path.display(), source.mode);
             let (mode, refresh) = (source.mode, source.refresh);
             let path_to_url = BTreeMap::from([(source.path, url)]);
-            return self.add_source_stage(name, &description, move |ctx| {
-                let downloader = shared_downloader(&downloader, ctx.config);
-                with_download_hint(
-                    Some(&hint),
-                    ParquetReader::new(&source_name, ctx.stats.clone()).process_remote(
-                        &path_to_url,
-                        mode,
-                        refresh,
-                        &downloader,
-                        ctx.feature_group,
-                        ctx.config,
-                        ctx.profile,
-                    ),
-                )
+            return self.add_source(name, &description, true, move |ctx| {
+                let downloader = shared_downloader(&downloader, &ctx.config);
+                let reader = ParquetReader::new(&source_name, ctx.stats.clone()).remote_source(
+                    move || Ok(path_to_url),
+                    mode,
+                    refresh,
+                    &downloader,
+                    &ctx.config,
+                    &ctx.profile,
+                );
+                Ok(with_source_download_hint(Some(hint), reader))
             });
         }
         self.add_download(&source);
         let path = source.path;
+        let source_name = name.to_string();
         self.add_parquet_source_lazy(
             name,
             vec![path.clone()],
-            move || Ok(vec![path]),
+            move || Ok(vec![path.clone()]),
             false,
             None,
             None,
+            move |ctx| ctx.downloads.when_downloaded(&source_name),
             Some(default_url.to_string()),
         )
     }
@@ -751,10 +929,11 @@ impl Planetiler {
         &mut self,
         name: &str,
         base: Vec<PathBuf>,
-        paths: impl FnOnce() -> anyhow::Result<Vec<PathBuf>> + 'static,
+        paths: impl Fn() -> anyhow::Result<Vec<PathBuf>> + Send + Sync + 'static,
         hive_partitioning: bool,
         get_id: Option<IdGenerator>,
         get_layer: Option<LayerGenerator>,
+        downloaded: impl FnOnce(&OpenContext) -> Done + 'static,
         default_url: Option<String>,
     ) -> anyhow::Result<&mut Self> {
         let free_after_reading = self.arguments.get_boolean(
@@ -767,13 +946,12 @@ impl Planetiler {
             self.input_paths.push(InputPath { id: name.to_string(), path, free_after_reading, reads_partial: true });
         }
         let source_name = name.to_string();
-        self.add_source_stage(name, &format!("Process features in {prefix}"), move |ctx| {
-            let paths = paths()?;
-            with_download_hint(
-                default_url.as_deref(),
+        self.add_source(name, &format!("Process features in {prefix}"), false, move |ctx| {
+            let downloaded = downloaded(ctx);
+            let reader =
                 ParquetReader::with_options(&source_name, ctx.stats.clone(), get_id, get_layer, hive_partitioning)
-                    .process(&paths, ctx.feature_group, ctx.config, ctx.profile),
-            )
+                    .source(paths, downloaded, &ctx.config, &ctx.profile);
+            Ok(with_source_download_hint(default_url, reader))
         })
     }
 
@@ -809,56 +987,48 @@ impl Planetiler {
         let id: IdGenerator = Arc::new(|tags: &Tags| tags.get("id").cloned().unwrap_or(Value::Null));
         let layer: LayerGenerator = Arc::new(|tags: &Tags| tags.get("type").cloned().unwrap_or(Value::Null));
 
-        if mode.fetch_while_processing() {
-            let (source_name, theme, type_) = (name.to_string(), theme.to_string(), type_.to_string());
-            let (downloader, stac) = (self.downloader.clone(), self.overture_stac.clone());
-            let description = format!("Process features in {} using {mode} range requests", type_dir.display());
-            return self.add_source_stage(name, &description, move |ctx| {
-                let urls = shared_overture_stac(&stac, &downloader, ctx.config).get_parquet_urls_from(
-                    &catalog_url,
-                    &theme,
-                    &type_,
-                    &ctx.config.bounds,
-                )?;
-                let path_to_url: BTreeMap<PathBuf, String> =
-                    urls.into_iter().map(|url| (local_path(&url), url)).collect();
-                ParquetReader::with_options(&source_name, ctx.stats.clone(), Some(id), Some(layer), true)
-                    .process_remote(
-                        &path_to_url,
-                        mode,
-                        refresh,
-                        &shared_downloader(&downloader, ctx.config),
-                        ctx.feature_group,
-                        ctx.config,
-                        ctx.profile,
-                    )
-            });
-        }
-
-        if mode.enabled() || refresh {
-            // ensure parent directory exists
-            file_utils::create_directory(&type_dir)?;
+        // sources get opened once the map bounds are known, so each one's catalog lookup starts then, all at once
+        let lookup = {
             let (theme, type_) = (theme.to_string(), type_.to_string());
             let (downloader, stac) = (self.downloader.clone(), self.overture_stac.clone());
-            // the catalog lookup needs the final map bounds, so download() calls this once they are resolved
-            self.add_lazy_download(name, true, move |config| {
-                let urls = shared_overture_stac(&stac, &downloader, config).get_parquet_urls_from(
+            move |config: &PlanetilerConfig| {
+                shared_overture_stac(&stac, &downloader, config).get_parquet_urls_from(
                     &catalog_url,
                     &theme,
                     &type_,
                     &config.bounds,
-                )?;
-                Ok(urls
-                    .into_iter()
-                    .map(|url| {
-                        let path = local_path(&url);
-                        (url, path)
-                    })
-                    .filter(|(_, path)| needs_download(path, refresh))
-                    .collect())
-            })?;
+                )
+            }
+        };
+        let downloader = self.downloader.clone();
+        let source_name = name.to_string();
+
+        if mode.fetch_while_processing() {
+            let description = format!("Process features in {} using {mode} range requests", type_dir.display());
+            return self.add_source(name, &description, true, move |ctx| {
+                let config = ctx.config.clone();
+                let path_to_url = move || {
+                    Ok(lookup(&config)?.into_iter().map(|url| (local_path(&url), url)).collect::<BTreeMap<_, _>>())
+                };
+                let reader = ParquetReader::with_options(&source_name, ctx.stats.clone(), Some(id), Some(layer), true);
+                Ok(Arc::new(reader.remote_source(
+                    path_to_url,
+                    mode,
+                    refresh,
+                    &shared_downloader(&downloader, &ctx.config),
+                    &ctx.config,
+                    &ctx.profile,
+                )))
+            });
+        }
+
+        let download = mode.enabled() || refresh;
+        if download {
+            // ensure parent directory exists
+            file_utils::create_directory(&type_dir)?;
         }
         let find_dir = type_dir.clone();
+        let download_name = name.to_string();
         self.add_parquet_source_lazy(
             name,
             vec![type_dir],
@@ -871,6 +1041,25 @@ impl Planetiler {
             true,
             Some(id),
             Some(layer),
+            move |ctx| {
+                if !download {
+                    return Done::completed();
+                }
+                let (config, downloads) = (ctx.config.clone(), ctx.downloads.clone());
+                let client = shared_downloader(&downloader, &config);
+                client.clone().spawn(move || {
+                    let files: Vec<(String, PathBuf)> = lookup(&config)?
+                        .into_iter()
+                        .map(|url| {
+                            let path = local_path(&url);
+                            (url, path)
+                        })
+                        .filter(|(_, path)| needs_download(path, refresh))
+                        .collect();
+                    downloads.start(&client, &download_name, files)?;
+                    downloads.when_downloaded(&download_name).wait()
+                })
+            },
             None,
         )
     }
@@ -928,16 +1117,12 @@ impl Planetiler {
         SourceArgs { name: name.to_string(), path, url, mode, refresh }
     }
 
-    /// Queues `source` for a full download before the stages run if it is incomplete or needs a refresh.
+    /// Queues `source` for a full download if it is incomplete or needs a refresh.
     fn add_download(&mut self, source: &SourceArgs) {
         if let Some(url) = &source.url
             && needs_download(&source.path, source.refresh)
         {
-            self.to_download.push(ToDownload {
-                id: source.name.clone(),
-                needs_bounds: false,
-                urls: DownloadUrls::Ready(vec![(url.clone(), source.path.clone())]),
-            });
+            self.to_download.push(ToDownload { id: source.name.clone(), url: url.clone(), path: source.path.clone() });
         }
     }
 
@@ -954,7 +1139,7 @@ impl Planetiler {
         self.append_stage(Stage {
             id: name.to_string(),
             details: vec![format!("{name}: {description}")],
-            task: Box::new(task),
+            kind: StageKind::Sequential(Box::new(task)),
         })
     }
 
@@ -967,7 +1152,45 @@ impl Planetiler {
         task: impl FnOnce(&mut StageContext<'_>) -> anyhow::Result<()> + 'static,
     ) -> anyhow::Result<&mut Self> {
         let task = self.if_source_used(name, Box::new(task));
-        self.append_stage(Stage { id: name.to_string(), details: vec![format!("{name}: {description}")], task })
+        let details = vec![format!("{name}: {description}")];
+        self.append_stage(Stage { id: name.to_string(), details, kind: StageKind::Sequential(task) })
+    }
+
+    /// Reads the sources added next to each other (anything but OpenStreetMap data) together in one shared pipeline
+    /// instead of one after another, which keeps more cores busy while sources are small or still downloading.
+    ///
+    /// Features from sources read together reach [`Profile::process_feature`] in no particular order, and
+    /// [`Profile::finish`] runs for each of them once all of them have been processed. Call
+    /// [`Planetiler::wait_for_previous_sources`] before adding a source that needs the ones before it to be finished
+    /// first. OpenStreetMap data and [stages](Planetiler::add_stage) always wait for the sources added before them. The
+    /// `--read-sources-sequentially` argument turns this off when running.
+    pub fn read_sources_together(&mut self) -> &mut Self {
+        self.read_sources_together = true;
+        self
+    }
+
+    /// Makes the next source added wait until the sources added before it have been processed and [`Profile::finish`]
+    /// has run for them, instead of being read together with them after [`Planetiler::read_sources_together`].
+    pub fn wait_for_previous_sources(&mut self) -> &mut Self {
+        self.next_source_waits_for_previous = true;
+        self
+    }
+
+    /// Adds a source that [`Planetiler::read_sources_together`] can read together with the sources added right before
+    /// and after it. `open` gets called once the map bounds are known.
+    fn add_source(
+        &mut self,
+        name: &str,
+        description: &str,
+        fetches_while_processing: bool,
+        open: impl FnOnce(&OpenContext) -> anyhow::Result<Arc<dyn SourceReader>> + 'static,
+    ) -> anyhow::Result<&mut Self> {
+        let waits_for_previous = std::mem::take(&mut self.next_source_waits_for_previous);
+        self.append_stage(Stage {
+            id: name.to_string(),
+            details: vec![format!("{name}: {description}")],
+            kind: StageKind::Source { fetches_while_processing, waits_for_previous, open: Box::new(open) },
+        })
     }
 
     /// Sets the default languages that will be used by [`Planetiler::translations`] when not overridden by the
@@ -1160,9 +1383,7 @@ impl Planetiler {
             if ctx.profile.cares_about_source(&name) {
                 task(ctx)
             } else {
-                crate::util::log_util::set_stage(&name);
-                tracing::info!("Skipping since profile does not use it");
-                crate::util::log_util::clear_stage();
+                log_unused(&name);
                 Ok(())
             }
         })
@@ -1192,23 +1413,6 @@ impl Planetiler {
     pub fn add_input_path(&mut self, name: &str, path: PathBuf, free_after_reading: bool) -> &mut Self {
         self.input_paths.push(InputPath { id: name.to_string(), path, free_after_reading, reads_partial: false });
         self
-    }
-
-    /// Queues downloads that are listed lazily (e.g. an Overture STAC catalog traversal): [`Planetiler::run`] calls
-    /// `resolve` with the final config on a background thread right before downloading. With `needs_bounds`, that
-    /// happens after the `.osm.pbf` the map bounds come from is downloaded.
-    pub fn add_lazy_download(
-        &mut self,
-        name: &str,
-        needs_bounds: bool,
-        resolve: impl FnOnce(&PlanetilerConfig) -> anyhow::Result<Vec<(String, PathBuf)>> + Send + 'static,
-    ) -> anyhow::Result<&mut Self> {
-        self.to_download.push(ToDownload {
-            id: name.to_string(),
-            needs_bounds,
-            urls: DownloadUrls::Lazy(Box::new(resolve)),
-        });
-        Ok(self)
     }
 
     /// Whether `--download` (or `--only_download`) was set.
@@ -1312,7 +1516,8 @@ impl Planetiler {
 
         tracing::info!("Building {} profile into {} in these phases:", profile.name(), output.uri);
         if !self.to_download.is_empty() {
-            let ids: Vec<&str> = self.to_download.iter().map(|d| d.id.as_str()).collect();
+            let mut ids: Vec<&str> = self.to_download.iter().map(|d| d.id.as_str()).collect();
+            ids.dedup();
             tracing::info!("  download: Download sources {ids:?}");
         }
         if !self.only_download_sources && self.fetch_wikidata {
@@ -1355,34 +1560,25 @@ impl Planetiler {
         parents.extend(output.get_local_base_path());
         file_utils::create_parent_directories(&parents)?;
 
-        let download_timer = (!self.to_download.is_empty()).then(|| self.stats.start_stage("download"));
         if reuse_existing_feature_db {
             // no source gets read, and the bounds come from the run that wrote the feature DB
             self.restore_source_info(&source_info_path)?;
-            // the stages don't need them, but --only-download and --fetch-wikidata (reads the .osm.pbf) still do
-            self.download(&profile, |_| true)?;
-        } else if self.bounds_need_osm_download() {
-            // sources that list their files for the map bounds wait for the .osm.pbf the bounds come from
-            self.download(&profile, |download| !download.needs_bounds)?;
-            // fail fast with "Run with --download" error since osm.pbf is needed for osm fallback
-            self.ensure_input_files_exist(&profile)?;
-            self.add_osm_bounds_fallback();
-            self.download(&profile, |download| download.needs_bounds)?;
         } else {
-            // the bounds don't wait for a download: given explicitly, no .osm.pbf, or it is already on disk
-            self.add_osm_bounds_fallback();
-            self.download(&profile, |_| true)?;
             self.ensure_input_files_exist(&profile)?;
+            self.add_osm_bounds_fallback(&profile)?;
         }
-        if let Some(timer) = download_timer {
-            timer.stop();
-        }
+        self.start_pending_downloads(&profile)?;
+        // A reused feature DB, --only-download and --only-fetch-wikidata don't read the sources, but their downloads
+        // still run, so only open the sources that need downloading.
+        let only_downloads = self.only_download_sources || self.only_fetch_wikidata || reuse_existing_feature_db;
+        let mut sources = self.open_sources(&profile, only_downloads)?;
         let config = self.config.clone();
         if self.fetch_osm_tile_stats {
             top_osm_tiles::download_precomputed(&shared_downloader(&self.downloader, &config));
         }
 
         if self.fetch_wikidata {
+            self.await_downloads("wikidata", self.downloads.all())?;
             let infile = self.osm_input_file.as_ref().ok_or_else(|| anyhow!("no OSM input file to fetch wikidata"))?;
             let outfile = self.wikidata_names_file.as_ref().ok_or_else(|| anyhow!("no wikidata cache file"))?;
             wikidata::fetch_with_max_age(
@@ -1402,15 +1598,24 @@ impl Planetiler {
             let loaded: WikidataTranslations = wikidata::load(file);
             let _ = self.wikidata_provider.0.set(Arc::new(loaded));
         }
-        if self.only_download_sources || self.only_fetch_wikidata {
-            return Ok(()); // exit only if just fetching wikidata or downloading sources
+        if only_downloads {
+            // A source whose files come from a catalog lookup (Overture) only starts its downloads once the lookup
+            // returns, so wait for the sources to be ready rather than for their downloads started so far.
+            let other_downloads =
+                self.downloads.all().into_iter().filter(|d| !sources.0.contains_key(d.id())).collect();
+            self.await_sources_and_downloads("download", &sources, other_downloads)?;
+            sources = OpenSources::default();
+            if self.only_download_sources || self.only_fetch_wikidata {
+                return Ok(()); // exit only if just fetching wikidata or downloading sources
+            }
         }
 
         if let Some(osm_input_file) = self.osm_input_file.clone()
             && !reuse_existing_feature_db
         {
-            self.check_disk_space(&profile, &osm_input_file, &output)?;
-            self.check_memory(&profile, &osm_input_file)?;
+            let osm_size = self.osm_size_bytes(&osm_input_file)?;
+            self.check_disk_space(&profile, osm_size, &output)?;
+            self.check_memory(&profile, osm_size)?;
         }
         let config = self.config.clone();
         // must construct this after bounds providers are added in order to infer bounds from the input source if not
@@ -1438,18 +1643,38 @@ impl Planetiler {
             feature_group.init_from_manifest(&chunk_manifest_path)?;
         } else {
             let group = Arc::new(feature_group);
+            // with read_sources_together(), sources next to each other get read together, a sequential stage needs
+            // everything before it to be finished
+            let mut read_together = vec![];
             for stage in std::mem::take(&mut self.stages) {
-                let mut ctx = StageContext {
-                    name: &stage.id,
-                    feature_group: &group,
-                    profile: &profile,
-                    config: &config,
-                    stats: &self.stats,
-                    metadata: &mut metadata,
-                    tmp_dir: &self.tmp_dir,
-                };
-                (stage.task)(&mut ctx).map_err(|e| stage_error(&stage.id, e))?;
+                match stage.kind {
+                    StageKind::Source { waits_for_previous, .. } => {
+                        // a source the profile doesn't use never got opened
+                        let Some(source) = sources.0.remove(&stage.id) else { continue };
+                        if !self.read_sources_together || self.read_sources_sequentially || waits_for_previous {
+                            self.process_together(&mut read_together, &group, &profile, &config)?;
+                        }
+                        // the stage that reads a source closes it
+                        read_together.push((stage.id, source));
+                    }
+                    StageKind::Sequential(task) => {
+                        self.process_together(&mut read_together, &group, &profile, &config)?;
+                        self.await_downloads(&stage.id, self.downloads.of(&stage.id))
+                            .map_err(|e| stage_error(&stage.id, e))?;
+                        let mut ctx = StageContext {
+                            name: &stage.id,
+                            feature_group: &group,
+                            profile: &profile,
+                            config: &config,
+                            stats: &self.stats,
+                            metadata: &mut metadata,
+                            tmp_dir: &self.tmp_dir,
+                        };
+                        task(&mut ctx).map_err(|e| stage_error(&stage.id, e))?;
+                    }
+                }
             }
+            self.process_together(&mut read_together, &group, &profile, &config)?;
             feature_group =
                 Arc::into_inner(group).ok_or_else(|| anyhow!("feature group still in use after reading sources"))?;
 
@@ -1504,13 +1729,12 @@ impl Planetiler {
     fn check_disk_space(
         &self,
         profile: &Arc<dyn Profile>,
-        osm_input_file: &OsmInputFile,
+        osm_size: u64,
         output: &TileArchiveConfig,
     ) -> anyhow::Result<()> {
         let config = &self.config;
         let read_phase = ResourceUsage::new("read phase disk");
         let write_phase = ResourceUsage::new("write phase disk");
-        let osm_size = osm_input_file.disk_usage_bytes();
         let node_map_size = OsmReader::estimate_node_location_usage_str(
             &config.node_map_type,
             &config.node_map_storage,
@@ -1553,10 +1777,9 @@ impl Planetiler {
         Ok(())
     }
 
-    fn check_memory(&self, profile: &Arc<dyn Profile>, osm_input_file: &OsmInputFile) -> anyhow::Result<()> {
+    fn check_memory(&self, profile: &Arc<dyn Profile>, osm_size: u64) -> anyhow::Result<()> {
         let config = &self.config;
         let check = ResourceUsage::new("read phase");
-        let osm_size = osm_input_file.disk_usage_bytes();
         let node_map_usages = OsmReader::estimate_node_location_usage_str(
             &config.node_map_type,
             &config.node_map_storage,
@@ -1594,66 +1817,217 @@ impl Planetiler {
         Ok(())
     }
 
-    /// Downloads the queued sources that match `filter`, leaving the others queued.
-    fn download(&mut self, profile: &Arc<dyn Profile>, filter: impl Fn(&ToDownload) -> bool) -> anyhow::Result<()> {
-        let (selected, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.to_download).into_iter().partition(filter);
-        self.to_download = rest;
-        let downloader = shared_downloader(&self.downloader, &self.config);
-        // start listing the files of all sources before waiting on any, since a catalog lookup can take a few seconds
-        let mut lookups = vec![];
-        for to_download in selected {
-            if !profile.cares_about_source(&to_download.id) {
+    /// Starts downloading every file queued by the sources the profile uses, without waiting for any of them.
+    fn start_pending_downloads(&mut self, profile: &Arc<dyn Profile>) -> anyhow::Result<()> {
+        let mut by_source: Vec<(String, Vec<(String, PathBuf)>)> = vec![];
+        for download in std::mem::take(&mut self.to_download) {
+            if !profile.cares_about_source(&download.id) {
                 continue;
             }
-            let id = to_download.id;
-            match to_download.urls {
-                DownloadUrls::Ready(urls) => lookups.push((id, Ok(urls))),
-                DownloadUrls::Lazy(lookup) => {
-                    let config = self.config.clone();
-                    let handle =
-                        std::thread::Builder::new().name(format!("resolve-{id}")).spawn(move || lookup(&config))?;
-                    lookups.push((id, Err(handle)));
-                }
+            let file = (download.url, download.path);
+            match by_source.iter_mut().find(|(id, _)| *id == download.id) {
+                Some((_, files)) if files.contains(&file) => {}
+                Some((_, files)) => files.push(file),
+                None => by_source.push((download.id, vec![file])),
             }
         }
-        for (id, lookup) in lookups {
-            let urls = match lookup {
-                Ok(urls) => urls,
-                Err(handle) => handle.join().map_err(|_| anyhow!("resolving downloads for {id} panicked"))??,
-            };
-            for (url, path) in urls {
-                downloader.add(&id, &url, path)?;
-            }
+        if by_source.is_empty() {
+            return Ok(());
         }
-        downloader.run()
+        let downloader = shared_downloader(&self.downloader, &self.config);
+        for (id, files) in by_source {
+            self.downloads.start(&downloader, &id, files)?;
+        }
+        Ok(())
     }
 
-    /// Returns true if the map bounds come from a `.osm.pbf` that isn't on disk yet (missing or downloading).
-    fn bounds_need_osm_download(&self) -> bool {
-        let Some(osm_input_file) = &self.osm_input_file else { return false };
-        if !self.config.bounds.is_world() {
-            return false;
+    /// Opens every source the profile uses, which starts whatever it can do before its turn to be read, except the ones
+    /// that fetch while processing if `only_downloads`.
+    fn open_sources(&mut self, profile: &Arc<dyn Profile>, only_downloads: bool) -> anyhow::Result<OpenSources> {
+        let context = OpenContext {
+            config: self.config.clone(),
+            profile: profile.clone(),
+            stats: self.stats.clone(),
+            tmp_dir: self.tmp_dir.clone(),
+            downloads: self.downloads.clone(),
+        };
+        let mut result = OpenSources::default();
+        for stage in std::mem::take(&mut self.stages) {
+            let Stage { id, details, kind } = stage;
+            let StageKind::Source { fetches_while_processing, waits_for_previous, open } = kind else {
+                self.stages.push(Stage { id, details, kind });
+                continue;
+            };
+            if !profile.cares_about_source(&id) {
+                log_unused(&id);
+            } else if !only_downloads || !fetches_while_processing {
+                let source = open(&context).map_err(|e| stage_error(&id, e))?;
+                // A source that isn't ready yet waits for downloads, which a catalog lookup (Overture) may only start
+                // later, so the row looks them up each time.
+                if !fetches_while_processing && (self.downloads.contains(&id) || !source.when_ready().is_done()) {
+                    let (downloads, id_done, id_total) = (self.downloads.clone(), id.clone(), id.clone());
+                    let total = downloads.clone();
+                    source.progress().set_download(
+                        move || downloads.of(&id_done).iter().map(Download::bytes_downloaded).sum(),
+                        move || total.of(&id_total).iter().map(Download::bytes_to_fetch).sum(),
+                    );
+                }
+                result.0.insert(id.clone(), source);
+            }
+            // keep the place of this source among the stages; it has been opened so there is nothing left to do with
+            // `open`
+            let open: SourceOpener = Box::new(|_| bail!("source already opened"));
+            let kind = StageKind::Source { fetches_while_processing, waits_for_previous, open };
+            self.stages.push(Stage { id, details, kind });
         }
-        let osm_path = osm_input_file.path();
-        !osm_path.exists() || self.to_download.iter().any(|download| {
-            !download.needs_bounds
-                && matches!(&download.urls, DownloadUrls::Ready(urls) if urls.iter().any(|(_, path)| path == osm_path))
-        })
+        Ok(result)
+    }
+
+    /// Reads the sources in `sources` in one shared pipeline, named after the source when there is only one, and empties
+    /// it.
+    fn process_together(
+        &mut self,
+        sources: &mut Vec<(String, Arc<dyn SourceReader>)>,
+        group: &Arc<FeatureGroup>,
+        profile: &Arc<dyn Profile>,
+        config: &Arc<PlanetilerConfig>,
+    ) -> anyhow::Result<()> {
+        if sources.is_empty() {
+            return Ok(());
+        }
+        let stage_name = if let [(name, _)] = sources.as_slice() {
+            name.clone()
+        } else {
+            self.multi_source_stages += 1;
+            match self.multi_source_stages {
+                1 => "sources".to_string(),
+                n => format!("sources-{n}"),
+            }
+        };
+        // show the downloads for later stages too, so every transfer in progress is visible
+        let mut other_downloads = BTreeMap::<String, Vec<Download>>::new();
+        for download in self.downloads.all() {
+            if !sources.iter().any(|(name, _)| name == download.id()) {
+                other_downloads.entry(download.id().to_string()).or_default().push(download);
+            }
+        }
+        let other_downloads = other_downloads
+            .into_iter()
+            .filter(|(_, downloads)| !downloads.iter().all(|d| d.done().is_done()))
+            .map(|(id, downloads)| download_progress(&id, downloads))
+            .collect();
+        let sources = std::mem::take(sources).into_iter().map(|(_, source)| source).collect();
+        process_sources(&stage_name, sources, other_downloads, group, config, profile, &self.stats)
+            .map_err(|e| stage_error(&stage_name, e))
+    }
+
+    fn await_downloads(&self, stage: &str, downloads: Vec<Download>) -> anyhow::Result<()> {
+        self.await_sources_and_downloads(stage, &OpenSources::default(), downloads)
+    }
+
+    /// Waits for `sources` to be ready and for `downloads` to finish, logging their progress under `stage` meanwhile.
+    fn await_sources_and_downloads(
+        &self,
+        stage: &str,
+        sources: &OpenSources,
+        downloads: Vec<Download>,
+    ) -> anyhow::Result<()> {
+        let waiting_for = sources.0.values().map(|s| s.when_ready()).chain(downloads.iter().map(Download::done));
+        let done = Done::join_all(waiting_for);
+        if !done.is_done() {
+            let mut rows: Vec<Arc<SourceProgress>> = sources.0.values().map(|s| s.progress().clone()).collect();
+            let mut by_source = BTreeMap::<String, Vec<Download>>::new();
+            for download in downloads {
+                by_source.entry(download.id().to_string()).or_default().push(download);
+            }
+            rows.extend(by_source.into_iter().map(|(id, downloads)| download_progress(&id, downloads)));
+            let mut loggers = ProgressLoggers::create();
+            for row in rows {
+                loggers = loggers.new_line().add(move || format!("  {}{}", row.name(), row.render()));
+            }
+            let loggers = loggers.new_line().add_process_stats();
+            let previous = log_util::get_stage();
+            log_util::set_stage(stage);
+            let result = loggers.await_and_log(&done, self.config.log_interval);
+            match previous {
+                Some(previous) => log_util::set_stage(&previous),
+                None => log_util::clear_stage(),
+            }
+            return result;
+        }
+        done.wait()
     }
 
     /// Makes the map bounds fall back to those of the `.osm.pbf` when none were given.
-    fn add_osm_bounds_fallback(&mut self) {
-        let Some(osm_input_file) = self.osm_input_file.clone() else { return };
+    fn add_osm_bounds_fallback(&mut self, profile: &Arc<dyn Profile>) -> anyhow::Result<()> {
+        let Some(osm_input_file) = self.osm_input_file.clone() else { return Ok(()) };
         if self.config.bounds.lat_lon_opt().is_some() {
-            return;
+            return Ok(());
         }
         let mut new_config = (*self.config).clone();
-        if !self.parse_node_bounds {
-            new_config.bounds.add_fallback_provider(&osm_input_file);
+        if !self.parse_node_bounds
+            && let Some(bounds) = self.osm_header_bounds(profile, &osm_input_file)?
+        {
+            new_config.bounds.add_fallback_provider(&SavedBounds(bounds));
         }
-        let node_bounds = OsmNodeBoundsProvider::new(osm_input_file, new_config.clone(), self.stats.clone());
-        new_config.bounds.add_fallback_provider(&node_bounds);
+        if new_config.bounds.lat_lon_opt().is_none() {
+            // only a scan through the nodes can tell, which needs the whole file
+            self.await_osm_download(profile, &osm_input_file)?;
+            let node_bounds = OsmNodeBoundsProvider::new(osm_input_file, new_config.clone(), self.stats.clone());
+            new_config.bounds.add_fallback_provider(&node_bounds);
+        }
         self.config = Arc::new(new_config);
+        Ok(())
+    }
+
+    /// Returns the bounds in the header of the `.osm.pbf`, without waiting for it if it has to be downloaded.
+    fn osm_header_bounds(
+        &mut self,
+        profile: &Arc<dyn Profile>,
+        osm_input_file: &OsmInputFile,
+    ) -> anyhow::Result<Option<Envelope>> {
+        let downloader = shared_downloader(&self.downloader, &self.config);
+        let queued =
+            self.to_download.iter_mut().find(|d| d.path == osm_input_file.path() && profile.cares_about_source(&d.id));
+        if let Some(download) = queued {
+            // The header is in the first few KB of the file, so read just that from the server and let everything that
+            // needs the bounds start while the rest downloads. Remember the resolved URL so the download doesn't look
+            // up a geofabrik: or aws: shortcut a second time.
+            download.url = downloader.resolve(&download.url)?;
+            let header = downloader
+                .fetch_range(&download.url, ByteRange::new(0, FILE_PREFIX_BYTES))
+                .and_then(|response| OsmInputFile::parse_header(&response.bytes));
+            match header {
+                Ok(header) => return Ok(header.map(|h| h.bounds)),
+                Err(e) => {
+                    // If the server doesn't support range requests, for example, read the header once the whole file
+                    // is here.
+                    tracing::debug!("Unable to read the header of {} before downloading it: {e:#}", download.url);
+                    self.await_osm_download(profile, osm_input_file)?;
+                }
+            }
+        }
+        Ok(osm_input_file.get_lat_lon_bounds())
+    }
+
+    fn await_osm_download(&mut self, profile: &Arc<dyn Profile>, osm_input_file: &OsmInputFile) -> anyhow::Result<()> {
+        self.start_pending_downloads(profile)?;
+        self.await_downloads("osm_bounds", self.osm_downloads(osm_input_file))
+    }
+
+    /// Returns the downloads of the `.osm.pbf` file, if it needs downloading.
+    fn osm_downloads(&self, osm_input_file: &OsmInputFile) -> Vec<Download> {
+        self.downloads.all().into_iter().filter(|d| d.output() == osm_input_file.path()).collect()
+    }
+
+    /// Returns the size of the `.osm.pbf` file, which may still be downloading.
+    fn osm_size_bytes(&self, osm_input_file: &OsmInputFile) -> anyhow::Result<u64> {
+        let mut download_size = 0;
+        for download in self.osm_downloads(osm_input_file) {
+            download_size += download.wait_for_size()?;
+        }
+        // an up-to-date file that didn't need downloading after all reports 0
+        Ok(if download_size > 0 { download_size } else { osm_input_file.disk_usage_bytes() })
     }
 
     // a reused feature DB skips reading the sources, so save what else reading them determined next to it
@@ -1682,8 +2056,10 @@ impl Planetiler {
     }
 
     fn ensure_input_files_exist(&self, profile: &Arc<dyn Profile>) -> anyhow::Result<()> {
+        let queued: HashSet<&Path> = self.to_download.iter().map(|d| d.path.as_path()).collect();
         for input_path in &self.input_paths {
-            if !profile.cares_about_source(&input_path.id) {
+            // files that are about to be downloaded don't have to exist yet
+            if !profile.cares_about_source(&input_path.id) || queued.contains(input_path.path.as_path()) {
                 continue;
             }
             if !input_path.path.exists() {
@@ -1772,74 +2148,33 @@ fn unzipped_sibling(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// Glue between the runner and the simple readers.
-mod simple_sources {
-    use std::path::{Path, PathBuf};
+fn log_unused(name: &str) {
+    log_util::set_stage(name);
+    tracing::info!("Skipping since profile does not use it");
+    log_util::clear_stage();
+}
 
-    use super::StageContext;
-    use crate::reader::geo_package_reader::GeoPackageReader;
-    use crate::reader::geojson::geo_json_reader::GeoJsonReader;
-    use crate::reader::natural_earth_reader::NaturalEarthReader;
-    use crate::reader::shapefile_options::ShapefileOptions;
-    use crate::reader::shapefile_reader::ShapefileReader;
+/// Returns a source that reads the files listed by `paths` with readers from `factory` once source `name` has been
+/// downloaded.
+fn file_source<R: SimpleReader + 'static>(
+    name: &str,
+    paths: impl Fn() -> anyhow::Result<Vec<PathBuf>> + Send + Sync + 'static,
+    factory: impl Fn(&Path) -> anyhow::Result<R> + Send + Sync + 'static,
+    ctx: &OpenContext,
+) -> Arc<dyn SourceReader> {
+    let downloaded = ctx.downloads.when_downloaded(name);
+    Arc::new(FileSource::new(name, paths, factory, downloaded, ctx.config.bounds.lat_lon()))
+}
 
-    pub fn process_shapefiles(
-        options: &ShapefileOptions,
-        paths: &[PathBuf],
-        ctx: &mut StageContext<'_>,
-    ) -> anyhow::Result<()> {
-        ShapefileReader::process_with_options(
-            ctx.name,
-            paths.to_vec(),
-            options,
-            ctx.feature_group,
-            ctx.config,
-            ctx.profile,
-            ctx.stats.clone(),
-        )
-    }
-
-    pub fn process_geopackages(
-        projection: Option<&str>,
-        paths: &[PathBuf],
-        unzip_dir: &Path,
-        keep_unzipped: bool,
-        ctx: &mut StageContext<'_>,
-    ) -> anyhow::Result<()> {
-        GeoPackageReader::process(
-            projection,
-            ctx.name,
-            paths.to_vec(),
-            unzip_dir,
-            ctx.feature_group,
-            ctx.config,
-            ctx.profile,
-            ctx.stats.clone(),
-            keep_unzipped,
-        )
-    }
-
-    pub fn process_geojson(paths: &[PathBuf], ctx: &mut StageContext<'_>) -> anyhow::Result<()> {
-        GeoJsonReader::process(ctx.name, paths.to_vec(), ctx.feature_group, ctx.config, ctx.profile, ctx.stats.clone())
-    }
-
-    pub fn process_natural_earth(
-        path: &Path,
-        unzip_dir: &Path,
-        keep_unzipped: bool,
-        ctx: &mut StageContext<'_>,
-    ) -> anyhow::Result<()> {
-        NaturalEarthReader::process(
-            ctx.name,
-            path,
-            unzip_dir,
-            ctx.feature_group,
-            ctx.config,
-            ctx.profile,
-            ctx.stats.clone(),
-            keep_unzipped,
-        )
-    }
+fn shapefile_source(
+    name: &str,
+    paths: impl Fn() -> anyhow::Result<Vec<PathBuf>> + Send + Sync + 'static,
+    options: ShapefileOptions,
+    ctx: &OpenContext,
+) -> Arc<dyn SourceReader> {
+    let (reader_name, bounds) = (name.to_string(), ctx.config.bounds.clone());
+    let factory = move |path: &Path| ShapefileReader::with_options(&reader_name, path, &bounds, &options);
+    file_source(name, paths, factory, ctx)
 }
 
 /// Reports the current size of a file for progress logging.
