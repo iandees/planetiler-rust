@@ -5,7 +5,7 @@ use std::fmt;
 
 /// An item with an `i64` key that can be used for sorting/grouping (Java `HasLongSortKey`).
 ///
-/// Keys are compared as **unsigned** 64-bit integers by [`FeatureSort`](super::feature_sort::FeatureSort) and
+/// Keys are compared as **unsigned** 64-bit integers by [`SortedRuns`](super::sorted_runs::SortedRuns) and
 /// [`LongMerger`](super::long_merger).
 pub trait HasLongSortKey {
     /// Value to sort/group items by.

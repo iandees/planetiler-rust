@@ -37,7 +37,6 @@ zstd = "0.14"
 lz4_flex = "0.14"
 brotli = "9"
 rusqlite = { version = "0.40", features = ["bundled"] }
-rmp = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml = "0.9"

@@ -1566,11 +1566,11 @@ impl Planetiler {
         let feature_db_name =
             self.feature_db_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let string_encoder_path = self.feature_db_path.join(format!("{feature_db_name}.strings"));
-        let chunk_manifest_path = self.feature_db_path.join(format!("{feature_db_name}.manifest"));
+        let run_manifest_path = self.feature_db_path.join(format!("{feature_db_name}.runs"));
         let source_info_path = self.feature_db_path.join(format!("{feature_db_name}.sources"));
         let has_reusable_feature_db = self.feature_db_path.exists()
             && string_encoder_path.exists()
-            && chunk_manifest_path.exists()
+            && run_manifest_path.exists()
             && source_info_path.exists();
         let reuse_existing_feature_db = config.reuse_feature_db && has_reusable_feature_db;
 
@@ -1595,7 +1595,6 @@ impl Planetiler {
                         tracing::info!("  {details}");
                     }
                 }
-                tracing::info!("  sort: Sort rendered features by tile ID");
             }
             tracing::info!("  archive: Encode each tile and write to {}", output.uri);
         }
@@ -1700,7 +1699,7 @@ impl Planetiler {
 
         if reuse_existing_feature_db {
             feature_group.load_string_encoders(&string_encoder_path)?;
-            feature_group.init_from_manifest(&chunk_manifest_path)?;
+            feature_group.init_from_manifest(&run_manifest_path)?;
         } else {
             let group = Arc::new(feature_group);
             // with read_sources_together(), sources next to each other get read together, a sequential stage needs
@@ -1754,7 +1753,7 @@ impl Planetiler {
             feature_group.prepare()?;
             if config.reuse_feature_db {
                 feature_group.save_string_encoders(&string_encoder_path)?;
-                feature_group.save_chunk_manifest(&chunk_manifest_path)?;
+                feature_group.save_run_manifest(&run_manifest_path)?;
                 self.save_source_info(&source_info_path, &config)?;
             }
         }
@@ -1819,8 +1818,10 @@ impl Planetiler {
             "temporary multipolygon geometry cache",
         );
         // feature db persists across read/write phase
-        read_phase.add_disk(Some(&self.feature_db_path), feature_size, "temporary feature storage");
-        write_phase.add_disk(Some(&self.feature_db_path), feature_size, "temporary feature storage");
+        if !config.features_in_memory {
+            read_phase.add_disk(Some(&self.feature_db_path), feature_size, "temporary feature storage");
+            write_phase.add_disk(Some(&self.feature_db_path), feature_size, "temporary feature storage");
+        }
         // output only needed during write phase
         write_phase.add_disk(output.get_local_path().as_deref(), output_size, "archive output");
         // inputs marked free_<name>_after_read are deleted before the write phase
@@ -1855,6 +1856,9 @@ impl Planetiler {
             .add_all(&node_map_usages)
             .add_all(&multipolygon_geometry_usages)
             .add_memory(profile.estimate_ram_required(osm_size), "temporary profile storage");
+        if config.features_in_memory {
+            check.add_memory(profile.estimate_intermediate_disk_bytes(osm_size), "features in memory");
+        }
 
         check.check_against_limits(config.force, true)?;
 
