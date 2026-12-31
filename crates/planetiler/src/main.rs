@@ -31,8 +31,6 @@ fn ok(result: anyhow::Result<()>) -> anyhow::Result<ExitCode> {
 fn openmaptiles(args: &[String]) -> anyhow::Result<ExitCode> {
     // override default sources to fix download issues with maptiler URLs
     let mut with_default_args = vec![
-        format!("--{}-url", planetiler_openmaptiles::open_map_tiles_profile::LAKE_CENTERLINE_SOURCE),
-        "https://github.com/acalcutt/osm-lakelines/releases/download/v12/lake_centerline.shp.zip".to_string(),
         format!("--{}-url", planetiler_openmaptiles::open_map_tiles_profile::NATURAL_EARTH_SOURCE),
         "https://naciscdn.org/naturalearth/packages/natural_earth_vector.sqlite.zip".to_string(),
     ];

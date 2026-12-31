@@ -84,15 +84,14 @@ fn random_options(rng: &mut Rng, max_threads: usize) -> Vec<(&'static str, Strin
     ]
 }
 
-fn run(dir: &Path, water: &Path, index: usize, options: &[(&'static str, String)]) -> PathBuf {
+fn run(dir: &Path, index: usize, options: &[(&'static str, String)]) -> PathBuf {
     let output = dir.join(format!("run-{index}.mbtiles"));
     let path = |p: &Path| p.display().to_string();
     let mut args = vec![
         ("osm_path", path(&core_resource("monaco-latest.osm.pbf"))),
         ("natural_earth_path", path(&core_resource("natural_earth_vector.sqlite.zip"))),
-        ("water_polygons_path", path(water)),
-        // no centerlines in monaco - so fake it out with an empty source
-        ("lake_centerlines_path", path(water)),
+        ("water_polygons_path", path(&core_resource("water_polygons.parquet"))),
+        ("lake_centerlines_path", path(&core_resource("lake_centerline.parquet"))),
         ("tmpdir", path(&dir.join(format!("tmp-{index}")))),
         ("mbtiles", path(&output)),
         ("force", "true".to_string()),
@@ -139,16 +138,13 @@ fn test_output_does_not_depend_on_thread_timing_or_tuning_options() {
     let mut rng = Rng(seed);
 
     let dir = tempfile::tempdir().unwrap();
-    let water = dir.path().join("water");
-    planetiler_core::util::file_utils::unzip_file(&core_resource("water-polygons-split-3857.zip"), &water).unwrap();
-
-    let reference = raw_tiles(&run(dir.path(), &water, 0, &[]));
+    let reference = raw_tiles(&run(dir.path(), 0, &[]));
     assert!(!reference.is_empty());
     for i in 1..runs {
         // run 1 repeats the arguments as given, so the tile bytes must be identical
         let options = if i == 1 { vec![] } else { random_options(&mut rng, max_threads) };
         println!("Run {i}: {options:?}");
-        let tiles = raw_tiles(&run(dir.path(), &water, i, &options));
+        let tiles = raw_tiles(&run(dir.path(), i, &options));
         let context = format!("run {i} differs from run 0, rerun with PLANETILER_FUZZ_SEED={seed} ({options:?})");
         if options.is_empty() {
             assert!(reference == tiles, "{context}");

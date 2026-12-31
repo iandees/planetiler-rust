@@ -36,18 +36,13 @@ fn output() -> &'static Output {
         let dir = tempfile::tempdir().unwrap();
         let tmp = dir.path();
         let db_path = tmp.join("output.mbtiles");
-        let water_path = tmp.join("water");
-        // extract first like Java
-        planetiler_core::util::file_utils::unzip_file(&core_resource("water-polygons-split-3857.zip"), &water_path)
-            .unwrap();
         let path = |p: &Path| p.display().to_string();
         open_map_tiles_main::run(&Arguments::of_pairs([
             // Override input source locations
             ("osm_path", path(&core_resource("monaco-latest.osm.pbf"))),
             ("natural_earth_path", path(&core_resource("natural_earth_vector.sqlite.zip"))),
-            ("water_polygons_path", path(&water_path)),
-            // no centerlines in monaco - so fake it out with an empty source
-            ("lake_centerlines_path", path(&water_path)),
+            ("water_polygons_path", path(&core_resource("water_polygons.parquet"))),
+            ("lake_centerlines_path", path(&core_resource("lake_centerline.parquet"))),
             // Override temp dir location
             ("tmpdir", path(&tmp.join("tmp"))),
             // Override output location
