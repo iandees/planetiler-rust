@@ -901,7 +901,8 @@ throwing.
 **CEL (`expression::stdlib`).** Uses the `cel` 0.15 crate: one shared `Env` (stdlib + strings extension + planetiler
 functions `coalesce` (0..32 args), `nullif`, `replaceRegex`, map `has(key, values...)`/`get`/`getOrDefault`/
 `getOrKeep`, `min`/`max` of lists, geometry `area(unit)`/`length(unit)`/`point_along_line`/`innermost_point`/
-`partial_line` and fields `lat lon min_lat max_lat min_lon max_lon bbox centroid centroid_if_convex validated_polygon
+`partial_line`, list `first`/`last`, plus the crate's lists extension (`distinct`, `reverse`, `flatten`, `slice`,
+`lists.range`; `sort`/`sortBy` are replaced by our own, which accept mixed integers and decimals like Java) and fields `lat lon min_lat max_lat min_lon max_lon bbox centroid centroid_if_convex validated_polygon
 point_on_surface line_midpoint innermost_point`). Scripts are parsed once into an AST and evaluated with
 `cel::Value::resolve_val` against a `VariableResolver` over the `ScriptContext`; `feature.tags` is a lazy map `Val`
 over the feature's tags (applies `tag_mappings`, `null` for missing keys, no per-feature map building). Static

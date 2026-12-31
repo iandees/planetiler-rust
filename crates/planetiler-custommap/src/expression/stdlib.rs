@@ -16,6 +16,7 @@
 //!   `null`.
 
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, OnceLock};
 
@@ -42,14 +43,20 @@ use crate::tag_value_producer::TagValueProducer;
 
 const VARARG_LIMIT: usize = 32;
 const HAS_FIELD: &str = "@planetiler_has_field";
+/// Replacements for the lists extension's `sort` and `sortBy` overloads, see [`rewrite_calls`].
+const SORT: &str = "@planetiler_sort";
+const SORT_BY_KEYS: &str = "@planetiler_sort_by_keys";
+/// The function `sortBy` expands into in the lists extension.
+const EXTENSION_SORT_BY_KEYS: &str = "@sortByAssociatedKeys";
 
 /// The CEL type of geometry values.
 pub static GEOMETRY_TYPE: Type = Type::new_unspecified_type("geometry");
 
-/// The shared CEL environment: the standard library, the strings extension and the planetiler functions.
+/// The shared CEL environment: the standard library, the strings and lists extensions and the planetiler functions.
 pub(crate) static CEL_ENV: LazyLock<Arc<Env>> = LazyLock::new(|| {
     let mut env = Env::stdlib();
     env.add_extension(cel::extensions::strings).expect("strings extension");
+    env.add_extension(cel::extensions::lists).expect("lists extension");
     register_planetiler_stdlib(&mut env).expect("planetiler stdlib");
     Arc::new(env)
 });
@@ -603,17 +610,18 @@ pub(crate) fn evaluate(expr: &IdedExpr, ctx: &ScriptContext<'_>) -> Result<Value
 /// Parses `script` into a CEL expression, expanding macros and rewriting presence tests.
 pub(crate) fn compile(script: &str) -> Result<IdedExpr, String> {
     let mut expr = CEL_ENV.parser().parse(script).map_err(|e| e.to_string())?;
-    rewrite_presence_tests(&mut expr);
+    rewrite_calls(&mut expr);
     Ok(expr)
 }
 
 /// Rewrites `has(x.f)` into `@planetiler_has_field(x, "f")` so that maps that return `null` for missing keys (like
-/// `feature.tags`) report missing keys as absent.
-fn rewrite_presence_tests(expr: &mut IdedExpr) {
+/// `feature.tags`) report missing keys as absent, and `list.sort()`/`list.sortBy(x, key)` to planetiler's own
+/// functions, which unlike the lists extension's can sort a mix of integers and decimals.
+fn rewrite_calls(expr: &mut IdedExpr) {
     use cel::common::ast::EntryExpr;
     match &mut expr.expr {
         Expr::Select(select) => {
-            rewrite_presence_tests(&mut select.operand);
+            rewrite_calls(&mut select.operand);
             if select.test {
                 let operand = std::mem::take(&mut *select.operand);
                 let field = std::mem::take(&mut select.field);
@@ -629,26 +637,31 @@ fn rewrite_presence_tests(expr: &mut IdedExpr) {
         }
         Expr::Call(call) => {
             if let Some(target) = &mut call.target {
-                rewrite_presence_tests(target);
+                rewrite_calls(target);
+                if call.func_name == "sort" && call.args.is_empty() {
+                    call.func_name = SORT.to_string();
+                } else if call.func_name == EXTENSION_SORT_BY_KEYS {
+                    call.func_name = SORT_BY_KEYS.to_string();
+                }
             }
-            call.args.iter_mut().for_each(rewrite_presence_tests);
+            call.args.iter_mut().for_each(rewrite_calls);
         }
         Expr::Comprehension(c) => {
-            rewrite_presence_tests(&mut c.iter_range);
-            rewrite_presence_tests(&mut c.accu_init);
-            rewrite_presence_tests(&mut c.loop_cond);
-            rewrite_presence_tests(&mut c.loop_step);
-            rewrite_presence_tests(&mut c.result);
+            rewrite_calls(&mut c.iter_range);
+            rewrite_calls(&mut c.accu_init);
+            rewrite_calls(&mut c.loop_cond);
+            rewrite_calls(&mut c.loop_step);
+            rewrite_calls(&mut c.result);
         }
-        Expr::List(list) => list.elements.iter_mut().for_each(rewrite_presence_tests),
+        Expr::List(list) => list.elements.iter_mut().for_each(rewrite_calls),
         Expr::Map(map) => {
             for entry in &mut map.entries {
                 match &mut entry.expr {
                     EntryExpr::MapEntry(e) => {
-                        rewrite_presence_tests(&mut e.key);
-                        rewrite_presence_tests(&mut e.value);
+                        rewrite_calls(&mut e.key);
+                        rewrite_calls(&mut e.value);
                     }
-                    EntryExpr::StructField(f) => rewrite_presence_tests(&mut f.value),
+                    EntryExpr::StructField(f) => rewrite_calls(&mut f.value),
                 }
             }
         }
@@ -656,10 +669,10 @@ fn rewrite_presence_tests(expr: &mut IdedExpr) {
             for entry in &mut s.entries {
                 match &mut entry.expr {
                     EntryExpr::MapEntry(e) => {
-                        rewrite_presence_tests(&mut e.key);
-                        rewrite_presence_tests(&mut e.value);
+                        rewrite_calls(&mut e.key);
+                        rewrite_calls(&mut e.value);
                     }
-                    EntryExpr::StructField(f) => rewrite_presence_tests(&mut f.value),
+                    EntryExpr::StructField(f) => rewrite_calls(&mut f.value),
                 }
             }
         }
@@ -712,7 +725,11 @@ pub(crate) fn check_references(expr: &IdedExpr, env: &ScriptEnvironment) -> Resu
             Expr::Select(select) => check(&select.operand, env, scope),
             Expr::Call(call) => {
                 if let Some(target) = &call.target {
-                    check(target, env, scope)?;
+                    // `lists.range` is a namespaced function, not a reference to a `lists` variable
+                    let namespace = call.func_name == "range" && matches!(&target.expr, Expr::Ident(n) if n == "lists");
+                    if !namespace {
+                        check(target, env, scope)?;
+                    }
                 }
                 call.args.iter().try_for_each(|a| check(a, env, scope))
             }
@@ -936,6 +953,72 @@ fn partial_line<'b, 'v>(args: Vec<CowVal<'b, 'v>>) -> CelResult<'b, 'v> {
     geometry_call(args[0].as_ref(), "partial_line", &[start, end])
 }
 
+/// The elements of a list.
+fn list_items<'a, 'v>(list: &'a (dyn Val + 'v)) -> Result<Vec<&'a (dyn Val + 'v)>, ExecutionError> {
+    let mut iter = list.as_iterable().ok_or_else(|| type_error(list, "list"))?.iter();
+    let mut items = Vec::new();
+    while let Some(item) = iter.next() {
+        items.push(item);
+    }
+    Ok(items)
+}
+
+/// Orders numbers by value (integers and decimals can be mixed), strings by character code and `false` before `true`.
+fn compare_vals(a: &dyn Val, b: &dyn Val) -> Option<Ordering> {
+    if let (Some(a), Some(b)) = (a.downcast_ref::<CelInt>(), b.downcast_ref::<CelInt>()) {
+        Some(a.inner().cmp(b.inner()))
+    } else if let (Ok(a), Ok(b)) = (as_f64(a), as_f64(b)) {
+        a.partial_cmp(&b)
+    } else if let (Ok(a), Ok(b)) = (as_str(a), as_str(b)) {
+        Some(a.cmp(b))
+    } else if let (Some(a), Some(b)) = (a.downcast_ref::<CelBool>(), b.downcast_ref::<CelBool>()) {
+        Some(a.inner().cmp(b.inner()))
+    } else {
+        None
+    }
+}
+
+/// Returns `items` in the ascending order of `keys`, keeping the order of items with equal keys.
+fn sorted_by<'b, 'v>(items: &[&(dyn Val + 'v)], keys: &[&(dyn Val + 'v)], function: &str) -> CelResult<'b, 'v> {
+    let error = || ExecutionError::function_error(function, "list elements can't be compared");
+    if items.len() != keys.len() {
+        return Err(error());
+    }
+    // every key has to be comparable with the first one, which rules out mixed types and NaN (which would make the
+    // sort panic)
+    if let Some(first) = keys.first()
+        && keys.iter().any(|key| compare_vals(*first, *key).is_none())
+    {
+        return Err(error());
+    }
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by(|&a, &b| compare_vals(keys[a], keys[b]).unwrap_or(Ordering::Equal));
+    Ok(CowVal::owned(CelList::from(order.into_iter().map(|i| items[i].clone_as_boxed()).collect::<Vec<_>>())))
+}
+
+/// `list.sort()`.
+fn sort<'b, 'v>(args: Vec<CowVal<'b, 'v>>) -> CelResult<'b, 'v> {
+    let items = list_items(args[0].as_ref())?;
+    sorted_by(&items, &items, "sort")
+}
+
+/// `list.sortBy(x, key)`, expanded by the lists extension into a call with the list of keys.
+fn sort_by_keys<'b, 'v>(args: Vec<CowVal<'b, 'v>>) -> CelResult<'b, 'v> {
+    sorted_by(&list_items(args[0].as_ref())?, &list_items(args[1].as_ref())?, "sortBy")
+}
+
+/// `list.first()`: the first element, or null if the list is empty.
+fn first<'b, 'v>(args: Vec<CowVal<'b, 'v>>) -> CelResult<'b, 'v> {
+    let first = list_items(args[0].as_ref())?.first().map(|v| CowVal::Owned(v.clone_as_boxed()));
+    Ok(first.unwrap_or_else(|| CowVal::owned(CelNull)))
+}
+
+/// `list.last()`: the last element, or null if the list is empty.
+fn last<'b, 'v>(args: Vec<CowVal<'b, 'v>>) -> CelResult<'b, 'v> {
+    let last = list_items(args[0].as_ref())?.last().map(|v| CowVal::Owned(v.clone_as_boxed()));
+    Ok(last.unwrap_or_else(|| CowVal::owned(CelNull)))
+}
+
 fn dyn_types(n: usize) -> Vec<Type> {
     (0..n).map(|_| DYN_TYPE).collect()
 }
@@ -960,6 +1043,10 @@ fn register_planetiler_stdlib(env: &mut Env) -> Result<(), cel::DeclarationError
     env.add_member_overload("get", "get", MAP_TYPE, vec![DYN_TYPE], map_get_fn)?;
     env.add_member_overload("getOrDefault", "getOrDefault", MAP_TYPE, vec![DYN_TYPE, DYN_TYPE], map_get_or_default)?;
     env.add_member_overload("getOrKeep", "getOrKeep", MAP_TYPE, vec![DYN_TYPE], map_get_or_keep)?;
+    env.add_member_overload(SORT, SORT, LIST_TYPE, vec![], sort)?;
+    env.add_member_overload(SORT_BY_KEYS, SORT_BY_KEYS, LIST_TYPE, vec![LIST_TYPE], sort_by_keys)?;
+    env.add_member_overload("first", "list_first", LIST_TYPE, vec![], first)?;
+    env.add_member_overload("last", "list_last", LIST_TYPE, vec![], last)?;
     env.add_overload("min", "min_list", vec![LIST_TYPE], min)?;
     env.add_overload("max", "max_list", vec![LIST_TYPE], max)?;
     let geom = || GEOMETRY_TYPE.to_owned();
