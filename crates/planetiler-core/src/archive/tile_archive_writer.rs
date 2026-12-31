@@ -310,7 +310,10 @@ struct EncoderState {
 
 impl<'a> ArchiveWriter<'a> {
     fn new(archive: &'a dyn WriteableTileArchive, config: &'a PlanetilerConfig, stats: &'a StatsRef) -> Self {
-        let tile_weights = TileWeights::read_from_file(&config.tile_weights);
+        let extents = config.bounds.clone().tile_extents();
+        let tile_weights = TileWeights::read_from_file_keeping(&config.tile_weights, |tile| {
+            tile.z <= config.maxzoom && extents.test(&tile)
+        });
         let tiles_by_zoom: Arc<Vec<Counter>> = Arc::new((0..=config.maxzoom).map(|_| Counter::new()).collect());
         let by_zoom = tiles_by_zoom.clone();
         let (minzoom, maxzoom) = (config.minzoom, config.maxzoom);
