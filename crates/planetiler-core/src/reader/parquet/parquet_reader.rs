@@ -37,18 +37,19 @@ use crate::reader::parquet::parquet_feature::ParquetFeature;
 use crate::reader::parquet::parquet_input_file::{Block, IdGenerator, ParquetInputFile, RowChunk};
 use crate::reader::remote::download_mode::DownloadMode;
 use crate::reader::remote::range_file::{self, RangeFile};
-use crate::reader::source_feature_processor::{finish_source, process_and_write_with_profile};
+use crate::reader::source_feature_processor::{CHUNK_ROWS, DISTRIBUTOR_CAPACITY, process_sources};
+use crate::reader::source_reader::{FeatureBatch, SourceProgress, SourceReader};
 use crate::stats::counter::{Counter, ThreadCounter};
 use crate::stats::process_info;
 use crate::stats::progress_loggers::ProgressLoggers;
 use crate::stats::stats::StatsRef;
 use crate::util::completable_futures::{in_completion_order, join_all_or_close};
 use crate::util::downloader::Downloader;
-use crate::util::file_utils::DiskBacked;
 use crate::util::format;
 use crate::util::request_planner::Plan;
 use crate::value::{Tags, Value};
 use crate::worker::distributor::Distributor;
+use crate::worker::Done;
 use crate::worker::worker_pipeline::{Builder, WorkerPipeline};
 
 pub const DEFAULT_LAYER: &str = "features";
@@ -59,15 +60,6 @@ const FOOTER_PREFETCH_BYTES: usize = 1 << 20;
 
 /// Opens the file at a path.
 type OpenFile<'a> = &'a (dyn Fn(&Path) -> Result<Arc<dyn RangeFile>> + Sync);
-
-/// Maximum number of rows in one unit of work handed to another thread: big enough that the handoff (a queue
-/// operation and often a thread wake-up) is negligible next to processing the rows, small enough to balance the end of
-/// the stage finely.
-const CHUNK_ROWS: usize = 256;
-
-/// Maximum number of chunks waiting in the [`Distributor`] queue for an idle thread (about 16k rows; Java queues up to
-/// 1,000 features).
-const DISTRIBUTOR_CAPACITY: usize = 64;
 
 /// Computes the layer name for a file from its hive partition fields.
 pub type LayerGenerator = Arc<dyn Fn(&Tags) -> Value + Send + Sync>;
@@ -176,6 +168,7 @@ impl Progress {
 }
 
 /// Reads features from geoparquet files.
+#[derive(Clone)]
 pub struct ParquetReader {
     source_name: String,
     id_generator: Option<IdGenerator>,
@@ -337,7 +330,13 @@ impl ParquetReader {
         config: &Arc<PlanetilerConfig>,
         profile: &Arc<dyn Profile>,
     ) -> Result<()> {
-        self.process_files(source_paths, &|path| range_file::open_local(path), false, writer, config, profile)
+        let paths = source_paths.to_vec();
+        self.process_source(
+            |reader| reader.source(move || Ok(paths.clone()), Done::completed(), config, profile),
+            writer,
+            config,
+            profile,
+        )
     }
 
     /// Like [`ParquetReader::process`] but reads files that aren't on local disk from their URL.
@@ -355,18 +354,18 @@ impl ParquetReader {
         config: &Arc<PlanetilerConfig>,
         profile: &Arc<dyn Profile>,
     ) -> Result<()> {
-        let paths: Vec<PathBuf> = path_to_url.keys().cloned().collect();
-        // opening a remote file and reading its footer take a round trip or two each, so open them all at once
-        let open =
-            |path: &Path| range_file::open(path, &path_to_url[path], FOOTER_PREFETCH_BYTES, mode, refresh, downloader);
-        self.process_files(&paths, &open, true, writer, config, profile)
+        let path_to_url = path_to_url.clone();
+        self.process_source(
+            |reader| reader.remote_source(move || Ok(path_to_url), mode, refresh, downloader, config, profile),
+            writer,
+            config,
+            profile,
+        )
     }
 
-    fn process_files(
+    fn process_source(
         &self,
-        source_paths: &[PathBuf],
-        open: OpenFile<'_>,
-        parallel_open: bool,
+        source: impl FnOnce(ParquetReader) -> ParquetSource,
         writer: &Arc<FeatureGroup>,
         config: &Arc<PlanetilerConfig>,
         profile: &Arc<dyn Profile>,
@@ -375,16 +374,53 @@ impl ParquetReader {
             info!("Skipping {} because the profile does not use it", self.source_name);
             return Ok(());
         }
-        let cares_about = |input: &PartialInput| profile.cares_about(input);
-        let stats = self.stats.clone();
-        let distributor = self.new_distributor();
-        self.run(source_paths, config, &cares_about, open, parallel_open, Some(writer), |builder, progress| {
-            process_and_write_with_profile(builder, writer, config, profile, &stats, move |prev, process| {
-                progress.process_blocks(prev, distributor.as_ref(), &mut |feature| process(&feature))
-            })
-        })?;
-        // hook for profile to do any post-processing after this source is read
-        finish_source(&self.source_name, writer, profile.as_ref(), config, &self.stats)
+        let (name, stats) = (self.source_name.clone(), self.stats.clone());
+        process_sources(&name, vec![Arc::new(source(self.clone()))], vec![], writer, config, profile, &stats)
+    }
+
+    /// Returns a source that reads the local files listed by `paths` once `downloaded` completes, to process together
+    /// with other sources in [`process_sources`].
+    pub fn source(
+        self,
+        paths: impl Fn() -> Result<Vec<PathBuf>> + Send + Sync + 'static,
+        downloaded: Done,
+        config: &PlanetilerConfig,
+        profile: &Arc<dyn Profile>,
+    ) -> ParquetSource {
+        // local files open quickly, so the read thread opens them when it gets to this source
+        ParquetSource::new(self, downloaded, Some(Box::new(paths)), config, profile)
+    }
+
+    /// Returns a source that reads local or remote files like [`ParquetReader::process_remote`], to process together
+    /// with other sources in [`process_sources`].
+    ///
+    /// Starts opening the files as soon as `path_to_url` returns, so they are usually open long before a read thread
+    /// gets to this source.
+    pub fn remote_source(
+        self,
+        path_to_url: impl FnOnce() -> Result<BTreeMap<PathBuf, String>> + Send + 'static,
+        mode: DownloadMode,
+        refresh: bool,
+        downloader: &Downloader,
+        config: &PlanetilerConfig,
+        profile: &Arc<dyn Profile>,
+    ) -> ParquetSource {
+        let source = ParquetSource::new(self, Done::new(), None, config, profile);
+        let (reader, files, bounds) = (source.reader.clone(), source.files.clone(), source.bounds.clone());
+        let (profile, ready, client) = (profile.clone(), source.ready.clone(), downloader.clone());
+        let opening = downloader.spawn(move || {
+            let path_to_url = path_to_url()?;
+            let paths: Vec<PathBuf> = path_to_url.keys().cloned().collect();
+            let open =
+                |path: &Path| range_file::open(path, &path_to_url[path], FOOTER_PREFETCH_BYTES, mode, refresh, &client);
+            // opening a remote file and reading its footer take a round trip or two each, so open them all at once
+            let opened = reader.open_files_with(&paths, &bounds, &|input| profile.cares_about(input), &open, true)?;
+            files.lock().opened(opened)
+        });
+        opening.on_complete(move |result| {
+            ready.complete(result.clone());
+        });
+        source
     }
 
     /// Reads every feature in `source_paths` within `config.bounds`, processing them on `config.feature_process_threads`
@@ -408,7 +444,6 @@ impl ParquetReader {
             cares_about,
             &|path| range_file::open_local(path),
             false,
-            None,
             |builder, progress| {
                 builder.sink_to("process", process_threads, move |prev| {
                     let mut process = processor_factory();
@@ -434,12 +469,11 @@ impl ParquetReader {
         cares_about: &dyn Fn(&PartialInput) -> bool,
         open: OpenFile<'_>,
         parallel_open: bool,
-        writer: Option<&Arc<FeatureGroup>>,
         build: impl FnOnce(Builder<Block>, Progress) -> WorkerPipeline,
     ) -> Result<()> {
         let timer = self.stats.start_stage(&self.source_name);
         let input_files = self.open_files_with(source_paths, &config.bounds, cares_about, open, parallel_open)?;
-        let result = self.run_files(&input_files, config, writer, build);
+        let result = self.run_files(&input_files, config, build);
         let closed: Result<()> = input_files.iter().try_for_each(|file| file.close());
         result?;
         closed?;
@@ -451,7 +485,6 @@ impl ParquetReader {
         &self,
         input_files: &[ParquetInputFile],
         config: &PlanetilerConfig,
-        writer: Option<&Arc<FeatureGroup>>,
         build: impl FnOnce(Builder<Block>, Progress) -> WorkerPipeline,
     ) -> Result<()> {
         let start = std::time::Instant::now();
@@ -462,31 +495,22 @@ impl ParquetReader {
         } else {
             input_files.iter().map(|f| f.count()).sum()
         };
-        let block_count: usize = input_files.iter().map(ParquetInputFile::block_count).sum();
         let progress = Progress {
             blocks: Counter::new_multi_thread_counter(),
             features: Counter::new_multi_thread_counter(),
             working_on: Arc::new(Mutex::new(BTreeMap::new())),
         };
-        let range_files: Vec<Arc<dyn RangeFile>> = input_files.iter().map(|f| f.file().clone()).collect();
-        // files complete on local disk fetch nothing, and opening a remote one always makes a request
-        let remote = range_files.iter().any(|file| file.requests_made() > 0);
-        // before the pipeline starts fetching: progress counts the row group bytes only, not the footers fetched
-        // already
-        let plans: Vec<Plan> = input_files.iter().map(ParquetInputFile::plan_fetch).collect();
-        let bytes_to_fetch: u64 = plans.iter().map(Plan::bytes).sum();
-        let requests_to_fetch: u64 = plans.iter().map(|plan| plan.http_requests.len() as u64).sum();
-        // files get read one after another, so the look-ahead only needs to cover one file's requests in flight
-        let bytes_in_flight = plans.iter().map(Plan::bytes_in_flight).max().unwrap_or(0);
         let process_threads = config.feature_process_threads.max(1);
-        let look_ahead = look_ahead_blocks(
-            block_count as u64,
-            input_files.iter().map(ParquetInputFile::bytes_to_read).sum(),
-            bytes_in_flight,
-            process_threads,
-        );
-        let bytes_fetched_before: u64 = range_files.iter().map(|f| f.bytes_fetched()).sum();
-        let requests_made_before: u64 = range_files.iter().map(|f| f.requests_made()).sum();
+        let FetchPlan {
+            range_files,
+            remote,
+            block_count,
+            bytes_to_fetch,
+            requests_to_fetch,
+            look_ahead,
+            bytes_fetched_before,
+            requests_made_before,
+        } = FetchPlan::new(input_files, process_threads);
         let input_blocks: Vec<Block> = input_files.iter().flat_map(ParquetInputFile::get).collect();
 
         let start_pipeline = WorkerPipeline::start(&self.source_name, self.stats.clone());
@@ -537,12 +561,6 @@ impl ParquetReader {
                         format::numeric(requests_to_fetch as i64, false)
                     )
                 });
-        }
-        if let Some(writer) = writer {
-            let (written, file) = (writer.clone(), writer.clone());
-            loggers = loggers
-                .add_rate_counter("write", move || written.num_features_written() as i64)
-                .add_file_size(file as Arc<dyn DiskBacked + Send + Sync>);
         }
         let loggers = loggers
             .new_line()
@@ -614,6 +632,171 @@ impl ParquetReader {
         let closed: Result<()> = files.iter().try_for_each(|file| file.close());
         result?;
         closed
+    }
+}
+
+type Paths = Box<dyn Fn() -> Result<Vec<PathBuf>> + Send + Sync>;
+
+/// The files a [`ParquetSource`] has open.
+#[derive(Default)]
+struct OpenFiles {
+    files: Vec<ParquetInputFile>,
+    closed: bool,
+}
+
+impl OpenFiles {
+    /// Keeps `files` to be closed with the source, or closes them right away if it was closed while they were opening.
+    fn opened(&mut self, files: Vec<ParquetInputFile>) -> Result<()> {
+        if self.closed {
+            files.iter().try_for_each(ParquetInputFile::close)
+        } else {
+            self.files = files;
+            Ok(())
+        }
+    }
+}
+
+/// The files of a [`ParquetReader`] as one source in the shared source pipeline.
+pub struct ParquetSource {
+    reader: Arc<ParquetReader>,
+    ready: Done,
+    /// Lists local files to open when reading, or `None` for remote files that get opened ahead of time.
+    local: Option<Paths>,
+    files: Arc<Mutex<OpenFiles>>,
+    bounds: Bounds,
+    profile: Arc<dyn Profile>,
+    process_threads: usize,
+    progress: Arc<SourceProgress>,
+}
+
+impl ParquetSource {
+    fn new(
+        reader: ParquetReader,
+        ready: Done,
+        local: Option<Paths>,
+        config: &PlanetilerConfig,
+        profile: &Arc<dyn Profile>,
+    ) -> ParquetSource {
+        let progress = SourceProgress::new(&reader.source_name);
+        ParquetSource {
+            reader: Arc::new(reader),
+            ready,
+            local,
+            files: Arc::default(),
+            bounds: config.bounds.clone(),
+            profile: profile.clone(),
+            process_threads: config.feature_process_threads.max(1),
+            progress,
+        }
+    }
+}
+
+impl SourceReader for ParquetSource {
+    fn when_ready(&self) -> Done {
+        self.ready.clone()
+    }
+
+    fn read(&self, next: &mut dyn FnMut(FeatureBatch)) -> Result<()> {
+        if let Some(paths) = &self.local {
+            let cares_about = |input: &PartialInput| self.profile.cares_about(input);
+            let opened = self.reader.open_files(&paths()?, &self.bounds, &cares_about)?;
+            self.files.lock().opened(opened)?;
+        }
+        let input_files = self.files.lock().files.clone();
+        // don't show % complete on features when a filter is present because to determine total # elements would
+        // take an expensive initial query, and % complete on blocks gives a good enough proxy
+        let feature_count: u64 = if input_files.iter().any(ParquetInputFile::has_filter) {
+            0
+        } else {
+            input_files.iter().map(|f| f.count()).sum()
+        };
+        let plan = FetchPlan::new(&input_files, self.process_threads);
+        self.progress.start_reading(feature_count, plan.block_count as u64);
+        if plan.remote {
+            let (fetched, before) = (plan.range_files.clone(), plan.bytes_fetched_before);
+            let total = plan.bytes_to_fetch;
+            self.progress.set_download(
+                move || fetched.iter().map(|f| f.bytes_fetched()).sum::<u64>().saturating_sub(before),
+                move || total,
+            );
+        }
+        // Pass on a block as soon as it's fetched, which may not be in file-order. Reading in file-order would
+        // block streaming/cached downloads on a previous slow request
+        in_completion_order(
+            input_files.iter().flat_map(ParquetInputFile::get),
+            plan.look_ahead,
+            |block| {
+                block.start_fetch_if_necessary();
+                block.when_fetched()
+            },
+            |block| next(FeatureBatch::Block(block)),
+        );
+        Ok(())
+    }
+
+    fn progress(&self) -> &Arc<SourceProgress> {
+        &self.progress
+    }
+
+    fn queue_capacity(&self, process_threads: usize) -> usize {
+        // remote blocks wait in memory, so don't queue more of them than the look-ahead needs
+        if self.local.is_none() { process_threads } else { 100 }
+    }
+
+    fn load_balancing(&self) -> bool {
+        self.reader.load_balancing
+    }
+
+    fn close(&self) -> Result<()> {
+        // processing threads read blocks from the files until the pipeline is done, so they stay open until here
+        let files = {
+            let mut open = self.files.lock();
+            open.closed = true;
+            std::mem::take(&mut open.files)
+        };
+        files.iter().try_for_each(ParquetInputFile::close)
+    }
+}
+
+/// What it takes to read the blocks of some files: how much to download and how far ahead.
+struct FetchPlan {
+    range_files: Vec<Arc<dyn RangeFile>>,
+    /// Whether any file is not on local disk.
+    remote: bool,
+    block_count: usize,
+    bytes_to_fetch: u64,
+    requests_to_fetch: u64,
+    look_ahead: usize,
+    bytes_fetched_before: u64,
+    requests_made_before: u64,
+}
+
+impl FetchPlan {
+    /// Must be called before any block of `input_files` starts fetching.
+    fn new(input_files: &[ParquetInputFile], process_threads: usize) -> FetchPlan {
+        let block_count: usize = input_files.iter().map(ParquetInputFile::block_count).sum();
+        let range_files: Vec<Arc<dyn RangeFile>> = input_files.iter().map(|f| f.file().clone()).collect();
+        // files complete on local disk fetch nothing, and opening a remote one always makes a request
+        let remote = range_files.iter().any(|file| file.requests_made() > 0);
+        // progress counts the row group bytes only, not the footers fetched already
+        let plans: Vec<Plan> = input_files.iter().map(ParquetInputFile::plan_fetch).collect();
+        // files get read one after another, so the look-ahead only needs to cover one file's requests in flight
+        let bytes_in_flight = plans.iter().map(Plan::bytes_in_flight).max().unwrap_or(0);
+        FetchPlan {
+            remote,
+            block_count,
+            bytes_to_fetch: plans.iter().map(Plan::bytes).sum(),
+            requests_to_fetch: plans.iter().map(|plan| plan.http_requests.len() as u64).sum(),
+            look_ahead: look_ahead_blocks(
+                block_count as u64,
+                input_files.iter().map(ParquetInputFile::bytes_to_read).sum(),
+                bytes_in_flight,
+                process_threads,
+            ),
+            bytes_fetched_before: range_files.iter().map(|f| f.bytes_fetched()).sum(),
+            requests_made_before: range_files.iter().map(|f| f.requests_made()).sum(),
+            range_files,
+        }
     }
 }
 
