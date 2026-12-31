@@ -2,6 +2,7 @@
 //! (`testPlanetilerRunner*`, `testPlanetilerMemoryCheck*`, `testReuseFeatureDb`).
 
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -998,6 +999,63 @@ fn test_shapefile_source_from_several_urls_reads_named_shapefiles_from_one_zip()
     )
     .unwrap();
     assert_eq!(1 + 8, ids.len());
+}
+
+/// A copy of natural_earth_shapefiles.zip with more copies of the ocean shapefile in `tools/`, like Natural Earth's full
+/// package has (upstream issue #1743).
+fn natural_earth_zip_with_ocean_copies_in_tools(dir: &Path) -> PathBuf {
+    let path = dir.join("natural_earth_vector.zip");
+    std::fs::copy(resource("natural_earth_shapefiles.zip"), &path).unwrap();
+    let original = std::fs::File::open(resource("natural_earth_shapefiles.zip")).unwrap();
+    let mut archive = zip::ZipArchive::new(original).unwrap();
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+    let mut writer = zip::ZipWriter::new_append(file).unwrap();
+    for copy_dir in ["tools/a", "tools/b"] {
+        for extension in ["shp", "shx", "dbf", "prj", "cpg"] {
+            let mut content = vec![];
+            archive
+                .by_name(&format!("10m_physical/ne_10m_ocean.{extension}"))
+                .unwrap()
+                .read_to_end(&mut content)
+                .unwrap();
+            writer
+                .start_file(format!("{copy_dir}/ne_10m_ocean.{extension}"), zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(&content).unwrap();
+        }
+    }
+    writer.finish().unwrap();
+    path
+}
+
+#[test]
+fn test_shapefile_source_from_several_urls_ignores_duplicates_of_shapefiles_it_does_not_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let zip = natural_earth_zip_with_ocean_copies_in_tools(temp.path());
+    let ids = run_shapefile_multi_url_source(
+        temp.path(),
+        temp.path().join("shapes"),
+        &["https://naciscdn.org/naturalearth/50m/cultural/ne_50m_urban_areas.zip"],
+        &[format!("--shapes-path={}", zip.display())],
+        None,
+    )
+    .unwrap();
+    assert_eq!(8, ids.len());
+}
+
+#[test]
+fn test_shapefile_source_from_several_urls_fails_on_duplicates_of_shapefiles_it_reads() {
+    let temp = tempfile::tempdir().unwrap();
+    let zip = natural_earth_zip_with_ocean_copies_in_tools(temp.path());
+    let error = run_shapefile_multi_url_source(
+        temp.path(),
+        temp.path().join("shapes"),
+        &["https://naciscdn.org/naturalearth/10m/physical/ne_10m_ocean.zip"],
+        &[format!("--shapes-path={}", zip.display())],
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(format!("{} contains more than one ne_10m_ocean.shp", zip.display()), error.to_string());
 }
 
 #[test]
