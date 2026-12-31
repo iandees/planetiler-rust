@@ -97,7 +97,7 @@ One row per area. The notes after the table describe each area's Rust API and it
 | `worker` (`Worker`, `WorkerPipeline`, `WorkQueue`, `WeightedHandoffQueue`, `Distributor`) | done (`processAndWrite` is `collection::feature_group::process_and_write`) |
 | `util` (format, ansi_colors, parse, imposm3_parsers, var_int, hashing, sort_key, merging_range_map, sliding_window, zoom_function, cache_by_zoom, bin_pack, common_string_encoder, byte_buffer_util, gzip, yaml, build_info, madvise, memory_estimator, file_utils, file_watcher, resource_usage, tile_weights, downloader, aws_osm, geofabrik, overture_stac, top_osm_tiles) | done |
 | benchmarks: `benchmark_var_int`, `benchmark_tile_coord` | done |
-| Archives (`archive::{tile, tile_encoding_result, readable_tile_archive, writeable_tile_archive, tile_archive_config, tile_archive_metadata(_de_ser), tile_archives}`, `mbtiles`, `pmtiles`, `files`, `stream`, `util::compare_archives`, `geo::tile_order`) | done (`TileArchiveMetadata::from_profile`; archive options are `config::arguments::Arguments`; `util::layer_attr_stats` re-exports the archive `FieldType`, and the two `VectorLayer` types stay separate on purpose (insertion-ordered vs sorted fields); `mbtiles::{verify, compare}` decode geometries like Java). Difference: `CompareArchives` (`planetiler compare`) skips byte-identical tiles and compares the others as normalized feature multisets per layer (layers paired by name; key `(geometry type, normalized geometry, tags[, id])`, ring start point / ring order / feature order / tag order ignored, `--ignore-ids`), reporting per-layer only-in-1 / only-in-2 feature counts by zoom with examples (see its module docs); it is the Java parity check, see `docs/switzerland-parity.md` |
+| Archives (`archive::{tile, tile_encoding_result, readable_tile_archive, writeable_tile_archive, tile_archive_config, tile_archive_metadata(_de_ser), tile_archives}`, `mbtiles`, `pmtiles`, `files`, `stream`, `util::compare_archives`, `geo::tile_order`, `check`) | done (`TileArchiveMetadata::from_profile`; archive options are `config::arguments::Arguments`; `util::layer_attr_stats` re-exports the archive `FieldType`, and the two `VectorLayer` types stay separate on purpose (insertion-ordered vs sorted fields); `mbtiles::{verify, compare}` decode geometries like Java). Difference: `CompareArchives` (`planetiler compare`) skips byte-identical tiles and compares the others as normalized feature multisets per layer (layers paired by name; key `(geometry type, normalized geometry, tags[, id])`, ring start point / ring order / feature order / tag order ignored, `--ignore-ids`), reporting per-layer only-in-1 / only-in-2 feature counts by zoom with examples (see its module docs); it is the Java parity check, see `docs/switzerland-parity.md` |
 | Benchmarks `benchmark_mbtiles_writer`, `benchmark_mbtiles_read`, `benchmark_pmtiles` (`crates/planetiler-benchmarks/src/bin`) | done |
 | `geo` (geo_utils, simplifiers, smoothers, line_splitter, geometry_pipeline/transformer, point/polygon index, unit, with_geometry, tile_order, simplify_method) + JTS ports (`is_valid`, `polygon_overlay` fix/precision-reduce/boolean ops, `interior_point`/centroid, `maximum_inscribed_circle`, `normalize`, `precision_model`, `wkt`, `crs`) + `util::loop_line_merger` + `geo::test_utils` | done (see notes below) |
 | `reader::osm::{osm_multipolygon, osm_way_splitter, osm_node_bounds_provider}` | done (`NodeLocationProvider` trait lives in `osm_multipolygon`, re-exported from `osm_reader`) |
@@ -792,6 +792,16 @@ of that port with the same API (`TODO(port)`: replace with `pub(crate) use plane
 feature constructors, `to_map`/`assert_submap` copies of the core test helpers, `SharedWikidataTranslations` so tests
 can add wikidata translations after building `Translations`). Per-layer tests live in each layer file.
 `tests/open_map_tiles_test.rs` ports `OpenMapTilesTest` (Monaco end-to-end, all counts match Java).
+
+### Archive checker notes (`check`, upstream #1776)
+
+`planetiler check <archive>` (alias `validate`) is `check::main`; `check::check_archive` checks any
+`ReadableTileArchive`, and `testing::assert_passes_archive_check` runs it on test outputs. PMTiles-only checks need
+the directory entries, reached through `ReadableTileArchive::as_pmtiles`. Differences from Java: invalid polygons are
+reported with `geo::is_valid::polygon_error` (JTS wording; the location can differ slightly from JTS's), an MLT decoder
+panic counts as a tile that does not decode, and tiles are read on the calling thread, which also logs progress,
+instead of in a `WorkerPipeline`. Upstream's `ZigZag` class is not ported: `vector_tile::zig_zag_{encode,decode}`
+serve the same purpose.
 
 ### Planetiler orchestrator notes (`planetiler::Planetiler`, CLI, examples)
 

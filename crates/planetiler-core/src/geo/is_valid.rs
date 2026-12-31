@@ -27,6 +27,28 @@ pub fn is_valid(geom: &Geometry<f64>) -> bool {
     validation_error(geom).is_none()
 }
 
+impl ValidationError {
+    /// Description of the problem, worded like JTS `TopologyValidationError`.
+    pub fn message(self) -> &'static str {
+        match self {
+            ValidationError::InvalidCoordinate => "Invalid Coordinate",
+            ValidationError::TooFewPoints => "Too few distinct points in geometry component",
+            ValidationError::RingNotClosed => "Ring is not closed",
+            ValidationError::SelfIntersection => "Self-intersection",
+            ValidationError::RingSelfIntersection => "Ring Self-intersection",
+            ValidationError::HoleOutsideShell => "Hole lies outside shell",
+            ValidationError::NestedHoles => "Holes are nested",
+            ValidationError::DisconnectedInterior => "Interior is disconnected",
+            ValidationError::NestedShells => "Nested shells",
+        }
+    }
+}
+
+/// Like [`validation_error`] for a single polygon, also returning where the problem is.
+pub fn polygon_error(polygon: &Polygon<f64>) -> Option<(ValidationError, Coord<f64>)> {
+    polygonal_error(std::slice::from_ref(polygon))
+}
+
 /// Returns the first validation problem found in `geom`, or `None` if it is valid.
 pub fn validation_error(geom: &Geometry<f64>) -> Option<ValidationError> {
     match geom {
@@ -35,10 +57,10 @@ pub fn validation_error(geom: &Geometry<f64>) -> Option<ValidationError> {
         Geometry::Line(l) => check_line(&LineString::from(*l)),
         Geometry::LineString(ls) => check_line(ls),
         Geometry::MultiLineString(mls) => mls.0.iter().find_map(check_line),
-        Geometry::Polygon(p) => polygonal_error(std::slice::from_ref(p)),
-        Geometry::MultiPolygon(mp) => polygonal_error(&mp.0),
-        Geometry::Rect(r) => polygonal_error(&[r.to_polygon()]),
-        Geometry::Triangle(t) => polygonal_error(&[t.to_polygon()]),
+        Geometry::Polygon(p) => polygon_error(p).map(|e| e.0),
+        Geometry::MultiPolygon(mp) => polygonal_error(&mp.0).map(|e| e.0),
+        Geometry::Rect(r) => polygon_error(&r.to_polygon()).map(|e| e.0),
+        Geometry::Triangle(t) => polygon_error(&t.to_polygon()).map(|e| e.0),
         Geometry::GeometryCollection(gc) => gc.0.iter().find_map(validation_error),
     }
 }
@@ -261,6 +283,22 @@ fn intersect(a0: Coord<f64>, a1: Coord<f64>, b0: Coord<f64>, b1: Coord<f64>) -> 
     SegIntersection::Touch(pt)
 }
 
+/// Where two segments that [`intersect`] reported as invalid cross, or an end of their overlap if they are collinear.
+fn crossing_point(a0: Coord<f64>, a1: Coord<f64>, b0: Coord<f64>, b1: Coord<f64>) -> Coord<f64> {
+    let (ax, ay) = (a1.x - a0.x, a1.y - a0.y);
+    let (bx, by) = (b1.x - b0.x, b1.y - b0.y);
+    let denominator = ax * by - ay * bx;
+    if denominator == 0.0 {
+        // collinear overlap: an end of one segment is within the other
+        return [b0, b1]
+            .into_iter()
+            .find(|p| p.x >= a0.x.min(a1.x) && p.x <= a0.x.max(a1.x) && p.y >= a0.y.min(a1.y) && p.y <= a0.y.max(a1.y))
+            .unwrap_or(a0);
+    }
+    let t = ((b0.x - a0.x) * by - (b0.y - a0.y) * bx) / denominator;
+    Coord { x: a0.x + t * ax, y: a0.y + t * ay }
+}
+
 fn quadrant(origin: Coord<f64>, p: Coord<f64>) -> i8 {
     let dx = p.x - origin.x;
     let dy = p.y - origin.y;
@@ -360,7 +398,7 @@ impl UnionFind {
     }
 }
 
-fn polygonal_error(polys: &[Polygon<f64>]) -> Option<ValidationError> {
+fn polygonal_error(polys: &[Polygon<f64>]) -> Option<(ValidationError, Coord<f64>)> {
     // build deduplicated rings; rings[poly_start[i]] is the shell of polygon i
     let mut rings: Vec<Ring> = Vec::new();
     let mut poly_rings: Vec<(usize, usize)> = Vec::with_capacity(polys.len());
@@ -373,15 +411,15 @@ fn polygonal_error(polys: &[Polygon<f64>]) -> Option<ValidationError> {
             if ring.0.is_empty() {
                 continue;
             }
-            if let Some(e) = ring.0.iter().find_map(check_coord) {
+            if let Some(e) = ring.0.iter().find_map(|c| Some((check_coord(c)?, *c))) {
                 return Some(e);
             }
             if ring.0.first() != ring.0.last() {
-                return Some(ValidationError::RingNotClosed);
+                return Some((ValidationError::RingNotClosed, ring.0[0]));
             }
             let r = Ring::new(&ring.0, pi);
             if r.pts.len() < 4 {
-                return Some(ValidationError::TooFewPoints);
+                return Some((ValidationError::TooFewPoints, ring.0[0]));
             }
             rings.push(r);
         }
@@ -440,7 +478,9 @@ fn polygonal_error(polys: &[Polygon<f64>]) -> Option<ValidationError> {
             }
             match intersect(a0, a1, b0, b1) {
                 SegIntersection::None => {}
-                SegIntersection::Invalid => return Some(ValidationError::SelfIntersection),
+                SegIntersection::Invalid => {
+                    return Some((ValidationError::SelfIntersection, crossing_point(a0, a1, b0, b1)));
+                }
                 SegIntersection::Touch(pt) => {
                     if a.ring == b.ring {
                         let n = ring_a.num_segments() as u32;
@@ -453,7 +493,7 @@ fn polygonal_error(polys: &[Polygon<f64>]) -> Option<ValidationError> {
                             None
                         };
                         if shared != Some(pt) {
-                            return Some(ValidationError::RingSelfIntersection);
+                            return Some((ValidationError::RingSelfIntersection, pt));
                         }
                     } else {
                         touches.push(Touch { pt, ring_a: a.ring, seg_a: a.idx, ring_b: b.ring, seg_b: b.idx });
@@ -470,7 +510,7 @@ fn polygonal_error(polys: &[Polygon<f64>]) -> Option<ValidationError> {
         let (a0, a1) = neighbors(ra, t.seg_a as usize, t.pt);
         let (b0, b1) = neighbors(rb, t.seg_b as usize, t.pt);
         if is_crossing(t.pt, a0, a1, b0, b1) {
-            return Some(ValidationError::SelfIntersection);
+            return Some((ValidationError::SelfIntersection, t.pt));
         }
     }
 
@@ -495,7 +535,10 @@ fn polygonal_error(polys: &[Polygon<f64>]) -> Option<ValidationError> {
                 uf.0.push(id);
             }
             if !uf.union(ring as usize, id) {
-                return Some(ValidationError::DisconnectedInterior);
+                return Some((
+                    ValidationError::DisconnectedInterior,
+                    Coord { x: f64::from_bits(x), y: f64::from_bits(y) },
+                ));
             }
         }
     }
@@ -505,11 +548,11 @@ fn polygonal_error(polys: &[Polygon<f64>]) -> Option<ValidationError> {
         let shell = &rings[start];
         for hole in &rings[start + 1..end] {
             if !shell.env_covers(hole) || !is_ring_inside(hole, shell) {
-                return Some(ValidationError::HoleOutsideShell);
+                return Some((ValidationError::HoleOutsideShell, hole.pts[0]));
             }
         }
         if end - start > 2 && has_nested_rings(&rings[start + 1..end]) {
-            return Some(ValidationError::NestedHoles);
+            return Some((ValidationError::NestedHoles, rings[start + 1].pts[0]));
         }
     }
 
@@ -529,7 +572,7 @@ fn polygonal_error(polys: &[Polygon<f64>]) -> Option<ValidationError> {
                 }
                 let (pj, pi) = (poly_rings[j], poly_rings[i]);
                 if is_shell_nested(shell_i, &rings[pj.0..pj.1]) || is_shell_nested(shell_j, &rings[pi.0..pi.1]) {
-                    return Some(ValidationError::NestedShells);
+                    return Some((ValidationError::NestedShells, shell_j.pts[0]));
                 }
             }
         }

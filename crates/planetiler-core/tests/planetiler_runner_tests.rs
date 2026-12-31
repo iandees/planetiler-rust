@@ -28,7 +28,9 @@ use planetiler_core::reader::remote::cached_range_file::CachedRangeFile;
 use planetiler_core::reader::source_feature::SourceFeature;
 use planetiler_core::testing::in_memory_stream_archive::InMemoryStreamArchive;
 use planetiler_core::testing::stub_downloader::StubDownloader;
-use planetiler_core::testing::{ComparableFeature, get_tile_map_with_compression, get_tile_map_with_format};
+use planetiler_core::testing::{
+    ComparableFeature, assert_passes_archive_check, get_tile_map_with_compression, get_tile_map_with_format,
+};
 use planetiler_core::util::gzip::gunzip;
 use planetiler_core::util::overture_stac::OvertureStac;
 use planetiler_core::value::Value;
@@ -72,6 +74,10 @@ fn read_tiles(
         "proto" | "pbf" => Box::new(InMemoryStreamArchive::from_protobuf(output).unwrap()),
         other => panic!("unsupported {other}"),
     };
+    let metadata_is_required = matches!(format, "mbtiles" | "pmtiles");
+    if metadata_is_required {
+        assert_passes_archive_check(archive.as_ref());
+    }
     let tiles = get_tile_map_with_format(archive.as_ref(), compression, tile_format).unwrap();
     let metadata = archive.metadata().unwrap().map(|m| m.to_map());
     (tiles, metadata)
@@ -407,6 +413,7 @@ impl<F: Fn(&dyn SourceFeature, &mut FeatureCollector<'_>) + Send + Sync> Profile
 
 fn mbtiles_tiles(path: &Path) -> BTreeMap<TileCoord, Vec<ComparableFeature>> {
     let db = Mbtiles::new_read_only_database(path).unwrap();
+    assert_passes_archive_check(&db);
     get_tile_map_with_compression(&db, TileCompression::Gzip).unwrap()
 }
 
