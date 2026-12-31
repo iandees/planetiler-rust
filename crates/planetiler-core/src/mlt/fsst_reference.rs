@@ -334,6 +334,7 @@ impl SymbolTableBuilder {
             let start = self.s_index_by_first2[a];
             if start > 0 {
                 let end = self.s_index_by_first2[a + 1];
+                #[allow(clippy::needless_range_loop)] // the index is used beyond the lookup
                 for code in start..end {
                     if self.symbols[code].matches(text, offset, 2) {
                         return code;
