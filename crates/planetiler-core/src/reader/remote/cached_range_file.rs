@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, bail};
 use parking_lot::Mutex;
@@ -185,8 +185,23 @@ impl Cache {
 /// A [`RangeFile`] that caches what it reads from a remote file on disk.
 pub struct CachedRangeFile {
     path: PathBuf,
-    remote: Option<HttpRangeFile>,
+    /// Where to fetch missing bytes from, `None` for a cache opened offline.
+    source: Option<Source>,
+    /// A cache reused from an earlier run may connect only once a missing range gets read, see
+    /// [`CachedRangeFile::open_refreshing_only_if_needed`].
+    remote: OnceLock<HttpRangeFile>,
+    connect_lock: Mutex<()>,
+    /// Set once the remote file turned out to have changed, so `close` deletes the stale cache.
+    stale: AtomicBool,
     cache: Arc<Cache>,
+}
+
+/// The remote file a cache was fetched from.
+struct Source {
+    url: String,
+    downloader: Downloader,
+    /// The version the cached bytes are from.
+    version: RemoteVersion,
 }
 
 /// Returns the file that lists the cached ranges of a partially downloaded file at `path`.
@@ -199,6 +214,7 @@ fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
 impl CachedRangeFile {
     fn new(
         path: &Path,
+        source: Option<Source>,
         remote: Option<HttpRangeFile>,
         length: i64,
         ranges: Vec<ByteRange>,
@@ -221,7 +237,10 @@ impl CachedRangeFile {
             .with_context(|| format!("opening {}", ranges_path.display()))?;
         Ok(CachedRangeFile {
             path: path.to_path_buf(),
-            remote,
+            source,
+            remote: remote.map(OnceLock::from).unwrap_or_default(),
+            connect_lock: Mutex::new(()),
+            stale: AtomicBool::new(false),
             cache: Arc::new(Cache {
                 ranges_path,
                 channel,
@@ -253,9 +272,11 @@ impl CachedRangeFile {
         Self::ranges_path(path).exists()
     }
 
-    /// Opens a cache of the remote file at `url` at `path`, reusing what a previous run fetched if the remote file
-    /// has not changed since then, or starting over if it has. A complete file at `path` gets replaced. Starting over
-    /// fetches the last `tail_bytes` bytes along the way (see [`HttpRangeFile::open`]).
+    /// Opens a cache of the remote file at `url` at `path`, checking the remote file's version right away: reuses
+    /// what a previous run fetched if the remote file has not changed since then, or starts over if it has. A complete
+    /// file at `path` gets replaced. Starting over fetches the last `tail_bytes` bytes along the way (see
+    /// [`HttpRangeFile::open`]). [`CachedRangeFile::open_refreshing_only_if_needed`] checks only once a range that
+    /// isn't cached gets read, [`CachedRangeFile::open_offline`] never.
     ///
     /// # Errors
     ///
@@ -263,7 +284,8 @@ impl CachedRangeFile {
     /// [`DownloadError::RangesNotSupported`] if the server does not support range requests.
     pub fn open(path: &Path, url: &str, tail_bytes: usize, downloader: &Downloader) -> anyhow::Result<CachedRangeFile> {
         if !Self::is_partial(path) {
-            return Self::create_new_with_remote(path, HttpRangeFile::open(downloader, url, tail_bytes)?);
+            let remote = HttpRangeFile::open(downloader, url, tail_bytes)?;
+            return Self::create_new_with_remote(path, url, downloader, remote);
         }
         // reusing a partial cache only needs the remote file's version, the tail is in the cache already
         let remote = HttpRangeFile::open(downloader, url, 0)?;
@@ -271,10 +293,82 @@ impl CachedRangeFile {
             && path.exists()
             && remote.is_same_version(&previous)
         {
-            return Self::new(path, Some(remote), previous.length, read_ranges(path)?, false);
+            let length = previous.length;
+            let source = Source { url: url.to_string(), downloader: downloader.clone(), version: previous };
+            return Self::new(path, Some(source), Some(remote), length, read_ranges(path)?, false);
         }
         tracing::info!("{url} changed since it was partially downloaded to {}, starting over", path.display());
-        Self::create_new_with_remote(path, remote)
+        Self::create_new_with_remote(path, url, downloader, remote)
+    }
+
+    /// Opens a cache like [`CachedRangeFile::open`] except it only checks whether the remote file has changed if new
+    /// bytes are needed, otherwise it can be read entirely offline.
+    ///
+    /// # Errors
+    ///
+    /// Like [`CachedRangeFile::open`].
+    pub fn open_refreshing_only_if_needed(
+        path: &Path,
+        url: &str,
+        tail_bytes: usize,
+        downloader: &Downloader,
+    ) -> anyhow::Result<CachedRangeFile> {
+        if Self::is_partial(path)
+            && path.exists()
+            && let Some(previous) = read_meta(path)
+        {
+            let ranges = read_ranges(path)?;
+            // if the tail isn't present we still have to open eagerly
+            let length = previous.length;
+            if length > 0 && ranges.iter().any(|r| r.offset < length as u64 && r.end() >= length as u64) {
+                let source = Source { url: url.to_string(), downloader: downloader.clone(), version: previous };
+                return Self::new(path, Some(source), None, length, ranges, false);
+            }
+        }
+        Self::open(path, url, tail_bytes, downloader)
+    }
+
+    /// Connects to the remote file to read more ranges as long as it is still the version the cached bytes are from.
+    ///
+    /// Returns false if the remote file changed since then, in which case reading missing ranges fails and closing
+    /// this deletes the cache, so the next open starts over.
+    ///
+    /// # Errors
+    ///
+    /// If this was opened offline or the remote file can't be opened.
+    pub fn connect_if_unchanged(&self) -> anyhow::Result<bool> {
+        let _lock = self.connect_lock.lock();
+        if self.remote.get().is_none() && !self.stale.load(Ordering::SeqCst) {
+            let Some(source) = &self.source else { bail!("{} was opened offline", self.path.display()) };
+            let opened = HttpRangeFile::open(&source.downloader, &source.url, 0)?;
+            if opened.is_same_version(&source.version) {
+                let _ = self.remote.set(opened);
+            } else {
+                opened.close()?;
+                tracing::info!(
+                    "{} changed since it was partially downloaded to {}, starting over",
+                    source.url,
+                    self.path.display()
+                );
+                self.stale.store(true, Ordering::SeqCst);
+            }
+        }
+        Ok(!self.stale.load(Ordering::SeqCst))
+    }
+
+    fn remote(&self) -> anyhow::Result<&HttpRangeFile> {
+        if let Some(remote) = self.remote.get() {
+            return Ok(remote);
+        }
+        self.connect_if_unchanged()?;
+        match (self.remote.get(), &self.source) {
+            (Some(remote), _) => Ok(remote),
+            (None, source) => Err(DownloadError::RemoteFileChanged {
+                url: source.as_ref().map_or_else(String::new, |s| s.url.clone()),
+                details: format!("since it was partially downloaded to {}", self.path.display()),
+            }
+            .into()),
+        }
     }
 
     /// Returns true if `path` is a complete copy of the remote file at `url` and, with `refresh`, of its current
@@ -287,9 +381,15 @@ impl CachedRangeFile {
         Ok(path.exists() && !Self::is_partial(path) && (!refresh || is_up_to_date(path, url, downloader)?))
     }
 
-    fn create_new_with_remote(path: &Path, remote: HttpRangeFile) -> anyhow::Result<CachedRangeFile> {
+    fn create_new_with_remote(
+        path: &Path,
+        url: &str,
+        downloader: &Downloader,
+        remote: HttpRangeFile,
+    ) -> anyhow::Result<CachedRangeFile> {
         let version = remote.version().clone();
-        let result = Self::create_new(path, Some(remote.clone()), &version)?;
+        let source = Source { url: url.to_string(), downloader: downloader.clone(), version: version.clone() };
+        let result = Self::create_new(path, Some(source), Some(remote.clone()), &version)?;
         // keep the bytes that came with the request that opened the file so they don't get fetched again
         let prefetched = remote.prefetched();
         result.write(prefetched.offset, &prefetched.bytes)?;
@@ -298,11 +398,12 @@ impl CachedRangeFile {
 
     /// Creates an empty cache at `path` of `version` of a remote file, replacing what was there.
     pub fn create(path: &Path, version: &RemoteVersion) -> anyhow::Result<CachedRangeFile> {
-        Self::create_new(path, None, version)
+        Self::create_new(path, None, None, version)
     }
 
     fn create_new(
         path: &Path,
+        source: Option<Source>,
         remote: Option<HttpRangeFile>,
         version: &RemoteVersion,
     ) -> anyhow::Result<CachedRangeFile> {
@@ -311,10 +412,10 @@ impl CachedRangeFile {
         // the ranges file marks the cache as partial, so it gets created before any data is written
         std::fs::write(Self::ranges_path(path), "")?;
         std::fs::write(Self::meta_path(path), serde_json::to_vec(version)?)?;
-        Self::new(path, remote, version.length, vec![], true)
+        Self::new(path, source, remote, version.length, vec![], true)
     }
 
-    /// Opens a cache at `path` left by a previous run without connecting to the remote server, so only the ranges
+    /// Opens a cache at `path` left by a previous run without ever connecting to the remote server, so only the ranges
     /// fetched before can be read.
     ///
     /// # Errors
@@ -324,7 +425,7 @@ impl CachedRangeFile {
         let previous = read_meta(path);
         match previous {
             Some(previous) if Self::is_partial(path) => {
-                Self::new(path, None, previous.length, read_ranges(path)?, false)
+                Self::new(path, None, None, previous.length, read_ranges(path)?, false)
             }
             _ => bail!("{} is not a partially downloaded file", path.display()),
         }
@@ -336,7 +437,10 @@ impl CachedRangeFile {
     ///
     /// If this was opened offline.
     pub fn url(&self) -> &str {
-        self.remote.as_ref().expect("no remote file").url()
+        match self.remote.get() {
+            Some(remote) => remote.url(),
+            None => &self.source.as_ref().expect("no remote file").url,
+        }
     }
 
     /// Returns the length of the file in bytes (-1 if not known yet).
@@ -356,7 +460,7 @@ impl CachedRangeFile {
     ///
     /// If a request fails after all retries or the file can't be written.
     pub fn fetch_missing(&self, progress: Arc<dyn Fn(u64) + Send + Sync>) -> anyhow::Result<()> {
-        let Some(remote) = &self.remote else { bail!("{} was opened offline", self.path.display()) };
+        let remote = self.remote()?;
         let cache = self.cache.clone();
         let listener: ByteListener = Arc::new(move |position, bytes| {
             cache.write(position, bytes)?;
@@ -410,28 +514,31 @@ impl CachedRangeFile {
 }
 
 impl RangeFile for CachedRangeFile {
-    // offline (no remote) nothing gets fetched: reading missing bytes fails instead
+    // offline (no source) nothing gets fetched: reading missing bytes fails instead
     fn needs_fetch(&self, offset: u64, length: u64) -> bool {
-        self.remote.is_some() && !self.cache.is_cached(offset, length)
+        self.source.is_some() && !self.cache.is_cached(offset, length)
     }
 
     fn plan_fetch(&self, ranges: &[ByteRange]) -> Plan {
-        match &self.remote {
-            None => Plan::EMPTY,
-            Some(remote) => {
-                let missing: Vec<ByteRange> =
-                    ranges.iter().copied().filter(|r| !self.cache.is_cached(r.offset, r.length)).collect();
-                remote.plan_fetch(&missing)
+        let Some(source) = &self.source else { return Plan::EMPTY };
+        let missing: Vec<ByteRange> =
+            ranges.iter().copied().filter(|r| !self.cache.is_cached(r.offset, r.length)).collect();
+        match self.remote.get() {
+            Some(remote) => remote.plan_fetch(&missing),
+            // planning needs no connection, so a cache that has every range never connects
+            None => {
+                let planner = source.downloader.planner();
+                planner.plan(&missing, self.length_bytes()).expect("ranges to fetch must be valid")
             }
         }
     }
 
     fn bytes_fetched(&self) -> u64 {
-        self.remote.as_ref().map_or(0, |r| r.bytes_fetched())
+        self.remote.get().map_or(0, |r| r.bytes_fetched())
     }
 
     fn requests_made(&self) -> u64 {
-        self.remote.as_ref().map_or(0, |r| r.requests_made())
+        self.remote.get().map_or(0, |r| r.requests_made())
     }
 
     fn length(&self) -> anyhow::Result<u64> {
@@ -446,9 +553,8 @@ impl RangeFile for CachedRangeFile {
         let mut from_remote: HashMap<ByteRange, Box<dyn Pending>> = HashMap::new();
         let missing: Vec<ByteRange> =
             ranges.iter().copied().filter(|r| !self.cache.is_cached(r.offset, r.length)).collect();
-        if let Some(remote) = &self.remote
-            && !missing.is_empty()
-        {
+        if self.source.is_some() && !missing.is_empty() {
+            let remote = self.remote()?;
             let cache = self.cache.clone();
             let listener: ByteListener = Arc::new(move |position, bytes| cache.write(position, bytes));
             let pending = remote.read_later_with(&missing, Some(listener))?;
@@ -466,7 +572,7 @@ impl RangeFile for CachedRangeFile {
         if self.cache.closed.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote.get() {
             remote.close()?;
         }
         self.cache.sync()?;
@@ -476,6 +582,9 @@ impl RangeFile for CachedRangeFile {
             self.cache.mark_finished_if_complete(&mut state)?;
         }
         state.ranges_file = None;
+        if self.stale.load(Ordering::SeqCst) {
+            file_utils::delete(&[&self.path, &self.cache.ranges_path, &Self::meta_path(&self.path)]);
+        }
         Ok(())
     }
 
@@ -484,7 +593,7 @@ impl RangeFile for CachedRangeFile {
     }
 
     fn describe(&self) -> String {
-        self.remote.as_ref().map_or_else(|| self.path.display().to_string(), |r| r.describe())
+        self.remote.get().map_or_else(|| self.path.display().to_string(), |r| r.describe())
     }
 }
 

@@ -1048,8 +1048,16 @@ impl Planetiler {
         let lookup = {
             let (theme, type_) = (theme.to_string(), type_.to_string());
             let (downloader, stac) = (self.downloader.clone(), self.overture_stac.clone());
+            let saved_list = type_dir.join("stac-lookup.json");
             move |config: &PlanetilerConfig| {
-                shared_overture_stac(&stac, &downloader, config).get_parquet_urls_from(&catalog_url, &theme, &type_, &config.bounds)
+                shared_overture_stac(&stac, &downloader, config).get_parquet_urls_saved(
+                    &catalog_url,
+                    &theme,
+                    &type_,
+                    &config.bounds,
+                    &saved_list,
+                    refresh,
+                )
             }
         };
         let downloader = self.downloader.clone();

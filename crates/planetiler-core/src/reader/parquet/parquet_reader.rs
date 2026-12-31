@@ -35,6 +35,7 @@ use crate::expression::expression::PartialInput;
 use crate::profile::Profile;
 use crate::reader::parquet::parquet_feature::ParquetFeature;
 use crate::reader::parquet::parquet_input_file::{Block, IdGenerator, ParquetInputFile, RowChunk};
+use crate::reader::remote::cached_range_file::CachedRangeFile;
 use crate::reader::remote::download_mode::DownloadMode;
 use crate::reader::remote::range_file::{self, RangeFile};
 use crate::reader::source_feature_processor::{CHUNK_ROWS, DISTRIBUTOR_CAPACITY, process_sources};
@@ -176,6 +177,8 @@ pub struct ParquetReader {
     hive_partitioning: bool,
     load_balancing: bool,
     stats: StatsRef,
+    /// Bytes to fetch from the end of a remote file with the request that opens it, smaller only in tests.
+    footer_prefetch_bytes: usize,
 }
 
 /// Returns `key=value` fields from the components of `path` (hive partitioning), or `None` if there are none.
@@ -209,6 +212,7 @@ impl ParquetReader {
     ) -> ParquetReader {
         ParquetReader {
             source_name: source_name.to_string(),
+            footer_prefetch_bytes: FOOTER_PREFETCH_BYTES,
             id_generator: get_id,
             layer_generator: get_layer,
             hive_partitioning,
@@ -264,7 +268,7 @@ impl ParquetReader {
     ) -> Result<Vec<ParquetInputFile>> {
         let paths: Vec<&PathBuf> =
             source_paths.iter().filter(|path| !path.file_name().is_some_and(|n| n == "_SUCCESS")).collect();
-        let open_one = |path: &PathBuf| -> Result<ParquetInputFile> {
+        let open_new = |path: &PathBuf| -> Result<ParquetInputFile> {
             let hive_partition_fields = if self.hive_partitioning { get_hive_partition_fields(path) } else { None };
             let layer = self.get_layer_name(path);
             let file = open(path)?;
@@ -282,6 +286,23 @@ impl ParquetReader {
                 // not closed by a ParquetInputFile that failed to open
                 let _ = file.close();
             })
+        };
+        let open_one = |path: &PathBuf| -> Result<ParquetInputFile> {
+            let input_file = open_new(path)?;
+            // Use the local cached file if it contains all bytes necessary without any network request, otherwise
+            // check if the remote version changed and if so then create a new file
+            if let Some(cached) = input_file.file().as_any().downcast_ref::<CachedRangeFile>()
+                && input_file.needs_fetch()
+            {
+                let unchanged = cached.connect_if_unchanged().inspect_err(|_| {
+                    let _ = input_file.close();
+                })?;
+                if !unchanged {
+                    input_file.close()?;
+                    return open_new(path);
+                }
+            }
+            Ok(input_file)
         };
         let results: Vec<Result<ParquetInputFile>> = if parallel {
             std::thread::scope(|scope| {
@@ -411,8 +432,9 @@ impl ParquetReader {
         let opening = downloader.spawn(move || {
             let path_to_url = path_to_url()?;
             let paths: Vec<PathBuf> = path_to_url.keys().cloned().collect();
-            let open =
-                |path: &Path| range_file::open(path, &path_to_url[path], FOOTER_PREFETCH_BYTES, mode, refresh, &client);
+            let open = |path: &Path| {
+                range_file::open(path, &path_to_url[path], reader.footer_prefetch_bytes, mode, refresh, &client)
+            };
             // opening a remote file and reading its footer take a round trip or two each, so open them all at once
             let opened = reader.open_files_with(&paths, &bounds, &|input| profile.cares_about(input), &open, true)?;
             files.lock().opened(opened)
@@ -769,7 +791,8 @@ impl FetchPlan {
     fn new(input_files: &[ParquetInputFile], process_threads: usize) -> FetchPlan {
         let block_count: usize = input_files.iter().map(ParquetInputFile::block_count).sum();
         let range_files: Vec<Arc<dyn RangeFile>> = input_files.iter().map(|f| f.file().clone()).collect();
-        // files complete on local disk fetch nothing, and opening a remote one always makes a request
+        // files complete on local disk and caches with every range needed fetch nothing, the others made a request to
+        // open the remote file by now
         let remote = range_files.iter().any(|file| file.requests_made() > 0);
         // progress counts the row group bytes only, not the footers fetched already
         let plans: Vec<Plan> = input_files.iter().map(ParquetInputFile::plan_fetch).collect();
@@ -1266,5 +1289,58 @@ mod tests {
 
         assert_eq!(3, progress.features_read());
         assert_eq!(Some(1.0), progress.fraction_read());
+    }
+
+    #[test]
+    fn test_rerun_fetches_ranges_missing_from_cache() {
+        use crate::reader::source_feature_processor::test_support::{CollectingProfile, config, run_with_group};
+        use crate::testing::stub_downloader::StubDownloader;
+
+        let url = "http://host/boston.parquet";
+        let bytes = std::fs::read(&bostons()[0]).unwrap();
+        let stub = |etag: &str| {
+            let downloader = StubDownloader::new(PlanetilerConfig::defaults());
+            downloader.put_with_validators(url, &bytes, Some(etag), None);
+            downloader
+        };
+        for changed_on_server in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("boston.parquet");
+            let read_cached = |downloader: &StubDownloader, bounds: Option<crate::geo::envelope::Envelope>| {
+                let mut config = config(true);
+                config.bounds = Bounds::new(bounds);
+                let profile = Arc::new(CollectingProfile::default());
+                run_with_group(config, profile.clone(), |group, config, profile, stats| {
+                    let mut reader = ParquetReader::new("source", stats);
+                    // The test files are smaller than the footer prefetch, so prefetch only the last 8 bytes to leave
+                    // the row groups out of the cache when bounds skip them.
+                    reader.footer_prefetch_bytes = 8;
+                    let urls = BTreeMap::from([(path.clone(), url.to_string())]);
+                    reader.process_remote(&urls, DownloadMode::Cached, false, downloader, group, config, profile)
+                });
+                let mut seen = profile.seen.lock().clone();
+                seen.sort();
+                seen
+            };
+            // bounds that miss the file leave only its footer in the cache
+            let outside_boston = crate::geo::envelope::Envelope::new(7.40, 7.44, 43.72, 43.75);
+            assert!(read_cached(&stub("\"v1\""), Some(outside_boston)).is_empty());
+            let downloader = stub(if changed_on_server { "\"v2\"" } else { "\"v1\"" });
+
+            let seen = read_cached(&downloader, None);
+
+            assert_eq!(3, seen.len());
+            // starting over fetches the footer again with the request that opens the file
+            let requests = downloader.requests();
+            assert_eq!(
+                changed_on_server,
+                requests.iter().any(|r| r.range.as_ref().is_some_and(|r| r.starts_with("bytes=-"))),
+                "{requests:?}"
+            );
+            // the next run has every range it needs, so it makes no requests
+            let offline = StubDownloader::new(PlanetilerConfig::defaults());
+            assert_eq!(seen, read_cached(&offline, None));
+            assert!(offline.requests().is_empty());
+        }
     }
 }

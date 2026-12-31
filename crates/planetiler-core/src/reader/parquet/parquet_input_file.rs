@@ -320,6 +320,11 @@ impl ParquetInputFile {
         self.inner.row_group_spans.iter().map(|span| span.length).sum()
     }
 
+    /// Returns true if reading the row groups needs bytes from the remote server.
+    pub fn needs_fetch(&self) -> bool {
+        self.inner.row_group_spans.iter().any(|span| self.inner.file.needs_fetch(span.offset, span.length))
+    }
+
     /// Returns the HTTP requests required to read the row groups from the remote server.
     pub fn plan_fetch(&self) -> Plan {
         self.inner.file.plan_fetch(&self.row_group_ranges_to_fetch())
@@ -434,7 +439,8 @@ impl Block {
             Some(pending) => Some((self.span.offset, Bytes::from(pending.get()?))),
             None => None,
         };
-        let input = RangeInputFile::new(file.file.clone(), file.length, prefetched);
+        let input = RangeInputFile::new(file.file.clone(), file.length, prefetched)
+            .with_read_ahead_end(self.span.offset + self.span.length);
         let mut intervals = vec![];
         if !file.interval_columns.is_empty() {
             let reader = SerializedFileReader::new(input.clone())?;
