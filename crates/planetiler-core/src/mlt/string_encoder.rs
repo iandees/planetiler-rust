@@ -9,6 +9,9 @@ use super::encoding::{
 use super::fsst;
 use super::integer_encoder::encode_int_stream;
 
+/// Smallest dictionary encoded column that FSST is tried for: it is expensive and only helps on larger data.
+const MIN_FSST_DICTIONARY_BYTES: usize = 2048;
+
 /// `StringEncoder.encodeSharedDictionary`: encodes several string columns (with `None` for missing values) sharing
 /// one dictionary. Returns `(number of streams, encoded bytes)`.
 pub fn encode_shared_dictionary(values: &[Vec<Option<&str>>], fast_pfor: bool, use_fsst: bool) -> (u32, Vec<u8>) {
@@ -46,6 +49,8 @@ pub fn encode_shared_dictionary(values: &[Vec<Option<&str>>], fast_pfor: bool, u
     let mut result =
         if using_fsst { encoded_shared_fsst_dictionary.expect("checked above") } else { encoded_shared_dictionary };
 
+    // the dictionary streams: length and data, or symbol lengths, symbols, value lengths and compressed values
+    let mut num_streams = if using_fsst { 4 } else { 2 };
     for (present, data) in present_streams.iter().zip(&data_streams) {
         if data.is_empty() {
             // If no values are present in this column add zero for number of streams
@@ -53,6 +58,7 @@ pub fn encode_shared_dictionary(values: &[Vec<Option<&str>>], fast_pfor: bool, u
             continue;
         }
         put_varint(&mut result, 2);
+        num_streams += 2;
         encode_boolean_stream(&mut result, present, PhysicalStreamType::Present);
         encode_int_stream(
             &mut result,
@@ -64,16 +70,19 @@ pub fn encode_shared_dictionary(values: &[Vec<Option<&str>>], fast_pfor: bool, u
         );
     }
     // TODO: make present stream optional
-    let num_streams = (if using_fsst { 5 } else { 3 }) + values.len() as u32 * 2;
     (num_streams, result)
 }
 
-/// `StringEncoder.encode`: the smallest of plain, dictionary and (if enabled) FSST dictionary encodings of a single
-/// string column. Returns `(number of streams, encoded bytes)`.
+/// `StringEncoder.encode`: the smallest of plain, dictionary and (if enabled and the dictionary encoded column is
+/// large enough) FSST dictionary encodings of a single string column. Returns `(number of streams, encoded bytes)`.
 pub fn encode(values: &[&str], fast_pfor: bool, use_fsst: bool) -> (u32, Vec<u8>) {
     let plain = encode_plain(values, fast_pfor);
     let dictionary = encode_dictionary(values, fast_pfor, true, false);
-    let fsst_dictionary = if use_fsst { Some(encode_fsst_dictionary(values, fast_pfor)) } else { None };
+    let fsst_dictionary = if use_fsst && dictionary.len() >= MIN_FSST_DICTIONARY_BYTES {
+        Some(encode_fsst_dictionary(values, fast_pfor))
+    } else {
+        None
+    };
     // Stream.min keeps the first of equal elements
     let mut best = (2, plain);
     if dictionary.len() < best.1.len() {
