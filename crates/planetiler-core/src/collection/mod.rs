@@ -3,6 +3,8 @@ pub mod append_store_mmap;
 pub mod append_store_ram;
 pub mod array_double_min_heap;
 pub mod array_long_long_map_mmap;
+#[cfg(target_os = "linux")]
+mod array_long_long_map_off_heap;
 pub mod array_long_long_map_ram;
 pub mod array_long_min_heap;
 mod compact_block;

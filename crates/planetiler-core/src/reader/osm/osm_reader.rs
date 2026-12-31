@@ -856,12 +856,11 @@ impl OsmReader {
                 );
             }
             LongLongMapType::Array => {
-                check.add_storage(
-                    path,
-                    kind,
-                    8 * max_node_id,
-                    "array node location cache (switch to compact to reduce size)",
-                );
+                // the file is sized for every node ID, in memory only the segments that get written are allocated:
+                // sparse extracts touch about 2 KB of pages per node until the pages fill up
+                let full_size = 8 * max_node_id;
+                let size = if storage == Storage::Mmap { full_size } else { full_size.min(nodes * 2048) };
+                check.add_storage(path, kind, size, "array node location cache (switch to compact to reduce size)");
             }
         }
         check

@@ -13,6 +13,9 @@ use super::long_long_map::{LongLongMap, LongLongMapWriter, MISSING_VALUE};
 
 type Segment = Arc<[AtomicI64]>;
 
+/// Keys must be below this: 68B, vs. 14B node IDs in December 2026.
+pub(crate) const MAX_KEY: u64 = 1 << 36;
+
 /// Parallel-write long-long map stored in RAM, see
 /// [`LongLongMapType::Array`](super::long_long_map::LongLongMapType).
 pub struct ArrayLongLongMapRam {
@@ -47,6 +50,14 @@ impl ArrayLongLongMapRam {
     }
 
     fn get_or_create_segment(&self, index: usize) -> anyhow::Result<Segment> {
+        if let Some(existing) = self.segment(index)? {
+            return Ok(existing);
+        }
+        // allocate outside the lock so writers don't wait for each other; if two create the same segment, one is
+        // dropped
+        // SAFETY: an all-zero `AtomicI64` is valid. Zeroed allocations only use physical memory for the pages that get
+        // written, which matters for extracts whose node IDs are spread thinly over the segments.
+        let created: Segment = unsafe { Arc::new_zeroed_slice(1usize << self.segment_bits).assume_init() };
         let mut segments = self.segments.lock();
         if self.sealed.load(Ordering::Acquire) {
             anyhow::bail!("Cannot write to map after it has been read");
@@ -54,13 +65,19 @@ impl ArrayLongLongMapRam {
         if segments.len() <= index {
             segments.resize(index + 1, None);
         }
-        let slot = &mut segments[index];
-        if slot.is_none() {
+        let segment = segments[index].get_or_insert_with(|| {
             self.num_segments.fetch_add(1, Ordering::Relaxed);
-            let seg: Segment = (0..(1usize << self.segment_bits)).map(|_| AtomicI64::new(0)).collect();
-            *slot = Some(seg);
+            created
+        });
+        Ok(segment.clone())
+    }
+
+    fn segment(&self, index: usize) -> anyhow::Result<Option<Segment>> {
+        let segments = self.segments.lock();
+        if self.sealed.load(Ordering::Acquire) {
+            anyhow::bail!("Cannot write to map after it has been read");
         }
-        Ok(slot.as_ref().unwrap().clone())
+        Ok(segments.get(index).cloned().flatten())
     }
 
     fn frozen(&self) -> &Vec<Option<Segment>> {
@@ -97,8 +114,8 @@ impl LongLongMapWriter for Writer<'_> {
         let key = key as u64;
         let segment = key >> self.map.segment_bits;
         if segment != self.last_segment || self.segment.is_none() {
-            if segment >= i32::MAX as u64 {
-                anyhow::bail!("Segment {segment} >= Integer.MAX_VALUE");
+            if key >= MAX_KEY {
+                anyhow::bail!("Key {key} is outside the array node map's range [0, {MAX_KEY})");
             }
             self.segment = Some(self.map.get_or_create_segment(segment as usize)?);
             self.last_segment = segment;

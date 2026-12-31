@@ -160,9 +160,24 @@ pub fn from(
         LongLongMapType::Compact => Box::new(CompactLongLongMap::new(storage, params)?),
         LongLongMapType::Array => match storage {
             Storage::Mmap => Box::new(ArrayLongLongMapMmap::new(&params.path, params.madvise)?),
-            Storage::Ram | Storage::Direct => Box::new(ArrayLongLongMapRam::new()),
+            Storage::Ram => Box::new(ArrayLongLongMapRam::new()),
+            Storage::Direct => array_off_heap_or_ram(),
         },
     })
+}
+
+/// `direct` storage for the array map is anonymous memory on Linux, and the same as `ram` elsewhere.
+fn array_off_heap_or_ram() -> Box<dyn LongLongMap> {
+    #[cfg(target_os = "linux")]
+    match super::array_long_long_map_off_heap::ArrayLongLongMapOffHeap::new() {
+        Ok(map) => return Box::new(map),
+        Err(e) => tracing::warn!(
+            "Failed to reserve memory for --nodemap-storage=direct ({e}); using --nodemap-storage=ram instead"
+        ),
+    }
+    #[cfg(not(target_os = "linux"))]
+    tracing::warn!("--nodemap-storage=direct for the array node map needs Linux; using --nodemap-storage=ram instead");
+    Box::new(ArrayLongLongMapRam::new())
 }
 
 /// Returns a new map using [`LongLongMapType::Compact`] and [`Storage::Ram`].
