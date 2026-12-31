@@ -1509,3 +1509,26 @@ fn test_sort_key() {
         );
     }
 }
+
+#[test]
+fn test_include_untagged_osm_nodes() {
+    for (option, expected) in
+        [("", false), ("process_untagged_osm_nodes: false", false), ("process_untagged_osm_nodes: true", true)]
+    {
+        let config = format!(
+            "{option}
+sources:
+  osm:
+    type: osm
+    url: geofabrik:rhode-island
+    local_path: data/rhode-island.osm.pbf
+layers:
+- id: testLayer
+  features:
+  - source: osm
+    geometry: point
+"
+        );
+        assert_eq!(expected, SchemaConfig::load_str(&config).unwrap().process_untagged_osm_nodes(), "{option}");
+    }
+}

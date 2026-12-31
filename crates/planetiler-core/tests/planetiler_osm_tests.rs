@@ -865,3 +865,35 @@ fn test_osm_relation_info_order_does_not_depend_on_relation_processing_order() {
     let shuffled: Vec<_> = [2, 5, 0, 3, 6, 1, 4].iter().map(|&i| relations[i].clone()).collect();
     assert_eq!(in_id_order, relation_info_order_for_way(&shuffled));
 }
+
+#[test]
+fn test_osm_untagged_nodes() {
+    struct UntaggedNodes(bool);
+    impl Profile for UntaggedNodes {
+        fn process_untagged_osm_nodes(&self) -> bool {
+            self.0
+        }
+
+        fn process_feature(&self, _source_feature: &dyn SourceFeature, features: &mut FeatureCollector<'_>) {
+            features.point("layer").set_zoom_range(0, 0).inherit_attr_from_source("attr");
+        }
+    }
+
+    for process_untagged_nodes in [false, true] {
+        let results = run_with_osm_elements_profile(
+            &[("threads", "1")],
+            vec![
+                node_with_tags(1, 0.0, 0.0, tags! {}),
+                node_with_tags(2, get_world_lat(0.75), get_world_lon(0.75), tags! {"attr" => "value"}),
+            ],
+            UntaggedNodes(process_untagged_nodes),
+        )
+        .unwrap();
+
+        let mut expected = vec![feature(new_point(192.0, 192.0), tags! {"attr" => "value"})];
+        if process_untagged_nodes {
+            expected.insert(0, feature(new_point(128.0, 128.0), tags! {}));
+        }
+        assert_submap(&tile_map([((0, 0, 0), expected)]), &results.tiles);
+    }
+}
