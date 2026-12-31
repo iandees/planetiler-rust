@@ -837,10 +837,20 @@ impl TileFeatures {
         &self.entries
     }
 
-    /// Returns true if `other` contains features with identical layer, geometry, and attributes as this tile - even
-    /// if the tiles have separate coordinates.
+    /// Returns true if this tile is guaranteed to produce the same output tile as `other`: both are on the same zoom
+    /// level, have the same contents (see [`TileFeatures::has_same_contents`]), and the profile's tile
+    /// post-processing does not depend on the tile coordinate (see [`Profile::post_process_every_tile`]).
     ///
     /// Used as an optimization to avoid re-encoding the same ocean tiles over and over again.
+    pub fn produces_same_output_as(&self, other: Option<&TileFeatures>) -> bool {
+        // Layer post-processing gets the zoom level, so tiles with the same contents on different zooms may differ.
+        other.is_some_and(|o| o.tile_coord.z == self.tile_coord.z)
+            && !self.shared.profile.post_process_every_tile()
+            && self.has_same_contents(other)
+    }
+
+    /// Returns true if `other` contains features with identical layer, geometry, and attributes as this tile - even
+    /// if the tiles have separate coordinates.
     pub fn has_same_contents(&self, other: Option<&TileFeatures>) -> bool {
         let Some(other) = other else { return false };
         other.entries.len() == self.entries.len()

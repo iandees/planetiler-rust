@@ -1,4 +1,4 @@
-//! Port of the integer codec MLT uses for `PhysicalLevelTechnique.FAST_PFOR`: JavaFastPFOR 0.3.10
+//! Port of the integer codec MLT uses for `PhysicalLevelTechnique.FAST_PFOR`: JavaFastPFOR 0.3.16
 //! `new Composition(new FastPFOR(), new VariableByte())` (block size 256, page size 65536), with the output words
 //! written big-endian like `EncodingUtils.encodeFastPfor128`.
 
@@ -63,10 +63,6 @@ fn bits(v: u32) -> usize {
 struct FastPfor {
     data_to_be_packed: Vec<Vec<u32>>,
     data_pointers: [usize; 33],
-    /// Number of leading entries of each `data_to_be_packed` array written by the current [`FastPfor::compress`]
-    /// call, zeroed again when it ends: the packing of a partial group of 32 exceptions reads entries past the
-    /// written ones, which are zeros in Java (fresh arrays per call), so they must be zeros here too.
-    dirty: [usize; 33],
     byte_container: Vec<u8>,
     freqs: [i32; 33],
 }
@@ -79,7 +75,6 @@ impl FastPfor {
         FastPfor {
             data_to_be_packed: vec![Vec::new(); 33],
             data_pointers: [0; 33],
-            dirty: [0; 33],
             byte_container: Vec::new(),
             freqs: [0; 33],
         }
@@ -125,9 +120,6 @@ impl FastPfor {
             }
         }
         out[headerpos] = (out.len() - headerpos) as u32;
-        for (dirty, &count) in self.dirty.iter_mut().zip(&self.data_pointers) {
-            *dirty = (*dirty).max(count);
-        }
         let bytesize = byte_container.len();
         while byte_container.len() & 3 != 0 {
             byte_container.push(0);
@@ -149,6 +141,8 @@ impl FastPfor {
             let count = self.data_pointers[k];
             if count != 0 {
                 out.push(count as u32);
+                // the packing of a partial group of 32 exceptions reads past them: pad with zeros
+                self.data_to_be_packed[k][count..count.next_multiple_of(32)].fill(0);
                 let mut j = 0;
                 while j < count {
                     fastpack(&self.data_to_be_packed[k][j..], out, k as u32);
@@ -173,10 +167,6 @@ impl FastPfor {
             let thissize = PAGE_SIZE.min(inlength - pos);
             self.encode_page(&input[pos..pos + thissize], out);
             pos += thissize;
-        }
-        for (packed, dirty) in self.data_to_be_packed.iter_mut().zip(&mut self.dirty) {
-            packed[..*dirty].fill(0);
-            *dirty = 0;
         }
         inlength
     }

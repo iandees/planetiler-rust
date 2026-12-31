@@ -1,5 +1,5 @@
 //! Decoder for the MLT tiles the [encoder](super::converter) produces (tag `0x01` layers with the encodings MLT
-//! 0.0.10 writes). Equivalent to Java `MltDecoder.decodeMlTile`, used by tests, the `compare` task and tile stats.
+//! 0.0.13 writes). Equivalent to Java `MltDecoder.decodeMlTile`, used by tests, the `compare` task and tile stats.
 
 use geo_types::{Coord, Geometry, LineString, MultiLineString, MultiPoint, MultiPolygon, Point, Polygon};
 
@@ -642,10 +642,10 @@ pub fn looks_like_mlt(bytes: &[u8]) -> bool {
 }
 
 /// Java `TileSizeStats.consumeColumn`: skips over a column, returning the number of attribute bytes it used (0 for
-/// ID and geometry columns).
+/// ID and geometry columns, and including the stream count otherwise).
 pub fn consume_column(column: &Column, tile: &[u8], offset: &mut usize) -> anyhow::Result<usize> {
-    let num_streams = if column.has_stream_count() { decode_varint(tile, offset)? } else { 0 };
     let start = *offset;
+    let num_streams = if column.has_stream_count() { decode_varint(tile, offset)? } else { 0 };
     if num_streams == 0 {
         if column.nullable {
             skip_stream(tile, offset)?;

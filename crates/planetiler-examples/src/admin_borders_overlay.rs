@@ -125,14 +125,9 @@ pub fn main<S: AsRef<str>>(args: &[S]) -> anyhow::Result<()> {
 
 /// Runs the example with `args`.
 pub fn run(args: Arguments) -> anyhow::Result<()> {
-    let area = args.get_string("area", "geofabrik area to download", "monaco");
     Planetiler::create(args)?
         .set_profile(AdminBordersOverlay)
-        .add_osm_source_with_url(
-            "osm",
-            Path::new("data").join("sources").join(format!("{area}.osm.pbf")),
-            Some(&format!("geofabrik:{area}")),
-        )?
+        .add_osm_source_for_area("osm", Path::new("data").join("sources"), "monaco")?
         .overwrite_output(Path::new("data").join("admin-borders.mbtiles"))?
         .run()
 }

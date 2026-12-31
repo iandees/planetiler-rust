@@ -5,15 +5,17 @@
 //! to [`Downloader`](crate::util::downloader::Downloader).
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 use crate::config::bounds::Bounds;
 use crate::geo::envelope::Envelope;
 use crate::util::downloader::Downloader;
+use crate::util::file_utils;
 
 pub const DEFAULT_CATALOG_URL: &str = "https://stac.overturemaps.org/catalog.json";
 
@@ -38,23 +40,9 @@ pub struct StacCatalog {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-pub struct SpatialExtent {
-    #[serde(default)]
-    pub bbox: Option<Vec<Option<Vec<f64>>>>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-pub struct StacExtent {
-    #[serde(default)]
-    pub spatial: Option<SpatialExtent>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
 pub struct StacCollection {
     #[serde(default)]
     pub links: Vec<StacLink>,
-    #[serde(default)]
-    pub extent: Option<StacExtent>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -69,6 +57,38 @@ pub struct StacItem {
     pub bbox: Option<Vec<f64>>,
     #[serde(default)]
     pub assets: BTreeMap<String, StacAsset>,
+}
+
+/// A parquet file in an Overture release.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ParquetFile {
+    /// Where to read the file from.
+    pub url: String,
+    /// `[min_lon, min_lat, max_lon, max_lat]` of the features in the file, or `None` if the catalog doesn't say.
+    #[serde(default)]
+    pub bbox: Option<Vec<f64>>,
+}
+
+impl ParquetFile {
+    /// Returns true if the file may have features in `lat_lon_bounds`.
+    pub fn intersects(&self, lat_lon_bounds: &Envelope) -> bool {
+        match &self.bbox {
+            Some(b) if b.len() >= 4 => lat_lon_bounds.intersects(&Envelope::new(b[0], b[2], b[1], b[3])),
+            // no bbox: include conservatively
+            _ => true,
+        }
+    }
+}
+
+/// The list of files in a release, saved so reruns don't have to look it up again.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedList {
+    catalog_url: String,
+    theme: String,
+    #[serde(rename = "type")]
+    type_: String,
+    files: Vec<ParquetFile>,
 }
 
 /// Lists the parquet files for a catalog URL, theme, type and bounds in place of walking the catalog.
@@ -116,6 +136,57 @@ impl OvertureStac {
         if let Some(lookup) = &self.lookup {
             return lookup(catalog_url, theme, type_, bounds);
         }
+        Ok(in_bounds(self.list_parquet_files(catalog_url, theme, type_)?, theme, type_, bounds))
+    }
+
+    /// Like [`OvertureStac::get_parquet_urls_from`], but saves the list of every file in the release for
+    /// `theme`/`type` in `saved_list` and filters it from there in later lookups with the same catalog, theme and type
+    /// (for any bounds) unless `refresh`, so reruns need no requests.
+    pub fn get_parquet_urls_saved(
+        &self,
+        catalog_url: &str,
+        theme: &str,
+        type_: &str,
+        bounds: &Bounds,
+        saved_list: &Path,
+        refresh: bool,
+    ) -> anyhow::Result<Vec<String>> {
+        if let Some(lookup) = &self.lookup {
+            return lookup(catalog_url, theme, type_, bounds);
+        }
+        if !refresh && saved_list.exists() {
+            let saved = std::fs::read(saved_list)
+                .map_err(anyhow::Error::from)
+                .and_then(|json| Ok(serde_json::from_slice::<SavedList>(&json)?));
+            match saved {
+                Ok(saved) if saved.catalog_url == catalog_url && saved.theme == theme && saved.type_ == type_ => {
+                    // Overture removes old releases after a while, so say how to move to the latest one.
+                    tracing::info!(
+                        "Using the list of {theme}/{type_} files an earlier run saved in {}, run with \
+                         --refresh-sources to look up the latest Overture release",
+                        saved_list.display()
+                    );
+                    return Ok(in_bounds(saved.files, theme, type_, bounds));
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!("Ignoring unreadable {}: {e:#}", saved_list.display()),
+            }
+        }
+        let saved = SavedList {
+            catalog_url: catalog_url.to_string(),
+            theme: theme.to_string(),
+            type_: type_.to_string(),
+            files: self.list_parquet_files(catalog_url, theme, type_)?,
+        };
+        file_utils::create_parent_directories(&[saved_list])?;
+        std::fs::write(saved_list, serde_json::to_vec(&saved)?)
+            .with_context(|| format!("Unable to save {}", saved_list.display()))?;
+        Ok(in_bounds(saved.files, theme, type_, bounds))
+    }
+
+    /// Returns every parquet file for `theme`/`type` in the latest Overture release of the STAC catalog at
+    /// `catalog_url`, in catalog order.
+    pub fn list_parquet_files(&self, catalog_url: &str, theme: &str, type_: &str) -> anyhow::Result<Vec<ParquetFile>> {
         tracing::info!("Fetching Overture STAC catalog from {catalog_url}");
         let catalog: StacCatalog = self.fetch(catalog_url)?;
         let latest_catalog_url = resolve_latest_catalog_url(&catalog, catalog_url)?;
@@ -132,14 +203,6 @@ impl OvertureStac {
         };
         let collection: StacCollection = self.fetch(&collection_url)?;
 
-        let lat_lon_bounds = if bounds.is_world() { None } else { Some(bounds.lat_lon()) };
-        if let Some(filter) = &lat_lon_bounds
-            && !collection_extent_intersects(&collection, filter)
-        {
-            tracing::debug!("Skipping collection {collection_url} - extent does not intersect bounds");
-            return Ok(vec![]);
-        }
-
         let item_urls: Vec<String> = collection
             .links
             .iter()
@@ -147,23 +210,18 @@ impl OvertureStac {
             .map(|l| resolve_url(&collection_url, l.href.as_deref().unwrap_or("")))
             .collect();
 
-        let results: Vec<anyhow::Result<Option<String>>> = std::thread::scope(|scope| {
+        let results: Vec<anyhow::Result<Option<ParquetFile>>> = std::thread::scope(|scope| {
             let handles: Vec<_> = item_urls
                 .iter()
                 .map(|item_url| {
-                    scope.spawn(move || -> anyhow::Result<Option<String>> {
+                    scope.spawn(move || -> anyhow::Result<Option<ParquetFile>> {
                         let item: StacItem = self.fetch(item_url)?;
-                        if let Some(filter) = &lat_lon_bounds
-                            && !item_bbox_intersects(&item, filter)
-                        {
-                            return Ok(None);
-                        }
                         // Prefer AWS, fall back to Azure.
                         let url = get_asset_href(&item, "aws").or_else(|| get_asset_href(&item, "azure"));
                         if url.is_none() {
                             tracing::warn!("No parquet asset found in STAC item {item_url}");
                         }
-                        Ok(url)
+                        Ok(url.map(|url| ParquetFile { url, bbox: item.bbox }))
                     })
                 })
                 .collect();
@@ -172,15 +230,24 @@ impl OvertureStac {
                 .map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("STAC fetch thread panicked"))))
                 .collect()
         });
-        let mut urls = vec![];
+        let mut files = vec![];
         for result in results {
-            if let Some(url) = result? {
-                urls.push(url);
-            }
+            files.extend(result?);
         }
-        tracing::info!("Found {} parquet files for theme={theme} type={type_} within bounds", urls.len());
-        Ok(urls)
+        Ok(files)
     }
+}
+
+/// Returns the URLs of the `files` that may have features in `bounds`.
+fn in_bounds(files: Vec<ParquetFile>, theme: &str, type_: &str, bounds: &Bounds) -> Vec<String> {
+    let lat_lon_bounds = (!bounds.is_world()).then(|| bounds.lat_lon());
+    let urls: Vec<String> = files
+        .into_iter()
+        .filter(|file| lat_lon_bounds.as_ref().is_none_or(|b| file.intersects(b)))
+        .map(|file| file.url)
+        .collect();
+    tracing::info!("Found {} parquet files for theme={theme} type={type_} within bounds", urls.len());
+    urls
 }
 
 /// Returns the URL of the latest release catalog linked from the root `catalog`.
@@ -215,29 +282,6 @@ pub fn resolve_child_url(catalog: &StacCatalog, base_url: &str, name: &str) -> O
 fn href_segment(href: &str) -> &str {
     let stripped = href.strip_prefix("./").unwrap_or(href);
     stripped.split('/').next().unwrap_or(stripped)
-}
-
-fn bbox_envelope(bbox: &[f64]) -> Envelope {
-    Envelope::new(bbox[0], bbox[2], bbox[1], bbox[3])
-}
-
-/// Returns false only if the collection's declared extent is known and does not overlap `filter`.
-fn collection_extent_intersects(collection: &StacCollection, filter: &Envelope) -> bool {
-    let Some(bboxes) = collection.extent.as_ref().and_then(|e| e.spatial.as_ref()).and_then(|s| s.bbox.as_ref()) else {
-        return true;
-    };
-    if bboxes.is_empty() {
-        return true;
-    }
-    bboxes.iter().flatten().filter(|b| b.len() >= 4).any(|b| filter.intersects(&bbox_envelope(b)))
-}
-
-/// Returns true if the STAC item's bbox overlaps `filter` (or the item has no bbox).
-pub fn item_bbox_intersects(item: &StacItem, filter: &Envelope) -> bool {
-    match &item.bbox {
-        Some(bbox) if bbox.len() >= 4 => filter.intersects(&bbox_envelope(bbox)),
-        _ => true,
-    }
 }
 
 fn get_asset_href(item: &StacItem, key: &str) -> Option<String> {
@@ -368,12 +412,47 @@ mod tests {
     #[test]
     fn bbox_intersects() {
         let monaco = Envelope::new(7.3, 7.5, 43.7, 43.8);
-        let west: StacItem = parse(r#"{"bbox": [-179.9, -84.3, -2.8, -22.5]}"#);
-        assert!(!item_bbox_intersects(&west, &monaco));
-        let europe: StacItem = parse(r#"{"bbox": [-10.0, 35.0, 30.0, 70.0]}"#);
-        assert!(item_bbox_intersects(&europe, &monaco));
-        let missing: StacItem = parse(r#"{"id": "some-item"}"#);
-        assert!(item_bbox_intersects(&missing, &monaco));
+        let file = |bbox| ParquetFile { url: "https://host/a.parquet".into(), bbox };
+        assert!(!file(Some(vec![-179.9, -84.3, -2.8, -22.5])).intersects(&monaco));
+        assert!(file(Some(vec![-10.0, 35.0, 30.0, 70.0])).intersects(&monaco));
+        assert!(file(None).intersects(&monaco));
+    }
+
+    #[test]
+    fn reuses_saved_list_for_any_bounds() {
+        let (boston_item, monaco_item) = (format!("{ITEM_BASE}boston.json"), format!("{ITEM_BASE}monaco.json"));
+        let stubs = [
+            CATALOG,
+            RELEASE,
+            THEME,
+            (
+                COLLECTION_URL,
+                r#"{"links": [{"rel": "item", "href": "./boston.json"}, {"rel": "item", "href": "./monaco.json"}]}"#,
+            ),
+            (
+                &boston_item,
+                r#"{"bbox": [-72, 42, -71, 43], "assets": {"aws": {"href": "https://host/boston.parquet"}}}"#,
+            ),
+            (&monaco_item, r#"{"bbox": [7, 43, 8, 44], "assets": {"aws": {"href": "https://host/monaco.parquet"}}}"#),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let saved = dir.path().join("type=building").join("stac-lookup.json");
+        let boston = Bounds::new(Some(Envelope::new(-71.1, -71.0, 42.3, 42.4)));
+        let monaco = Bounds::new(Some(Envelope::new(7.3, 7.5, 43.7, 43.8)));
+        let catalog_url = CATALOG.0;
+        let lookup = |stac: &OvertureStac, bounds: &Bounds, refresh: bool| {
+            stac.get_parquet_urls_saved(catalog_url, "buildings", "building", bounds, &saved, refresh)
+        };
+
+        assert_eq!(vec!["https://host/boston.parquet"], lookup(&stub_stac(&stubs), &boston, false).unwrap());
+        // a server with nothing on it: the saved list answers without requests
+        let offline = stub_stac(&[]);
+        assert_eq!(vec!["https://host/monaco.parquet"], lookup(&offline, &monaco, false).unwrap());
+        assert_eq!(2, lookup(&offline, &Bounds::world(), false).unwrap().len());
+        assert!(lookup(&offline, &monaco, true).is_err());
+        assert!(
+            offline.get_parquet_urls_saved("https://other", "buildings", "building", &monaco, &saved, false).is_err()
+        );
     }
 
     #[test]

@@ -650,7 +650,7 @@ mod tests {
 
     #[test]
     fn test_long_long_map_provider() {
-        let map = crate::collection::long_long_map::new_in_memory_sorted_table();
+        let map = crate::collection::long_long_map::new_in_memory();
         let encode = |lon, lat| geo_utils::encode_flat_location(lon, lat) as i64;
         {
             let mut writer = map.new_writer();

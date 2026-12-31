@@ -34,11 +34,9 @@ pub fn run(in_args: Arguments) -> anyhow::Result<()> {
         ("maxzoom", zoom.to_string()),
         ("tile_warning_size_mb", "100".to_string()),
     ]));
-    let area = args.get_string("area", "geofabrik area to download", "monaco");
-    let url = if area.eq_ignore_ascii_case("planet") { "aws:latest".to_string() } else { format!("geofabrik:{area}") };
     Planetiler::create(args)?
         .set_profile(OsmQaTiles)
-        .add_osm_source_with_url("osm", Path::new("data").join("sources").join(format!("{area}.osm.pbf")), Some(&url))?
+        .add_osm_source_for_area("osm", Path::new("data").join("sources"), "monaco")?
         .overwrite_output(Path::new("data").join("qa.mbtiles"))?
         .run()
 }

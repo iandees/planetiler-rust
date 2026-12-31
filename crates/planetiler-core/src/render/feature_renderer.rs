@@ -143,6 +143,9 @@ impl FeatureRenderer {
         // here to avoid processing features that won't emit anything
         let puntal = is_puntal(geometry);
         for zoom in (feature.get_min_zoom()..=feature.get_max_zoom()).rev() {
+            if self.config.skip_zoom(zoom) {
+                continue;
+            }
             let scale = (1u64 << zoom) as f64;
             let min_size = feature.get_min_pixel_size_at_zoom(zoom);
             if feature.has_linear_ranges() {
@@ -1877,5 +1880,51 @@ mod tests {
             t14(0, 0),
         );
         assert_eq!(vec![(ls(&[128.0, 128.0, 128.0 + 10.0, 128.0]), tags! {"k" => "v"})], rendered);
+    }
+
+    #[test]
+    fn test_skip_zooms() {
+        fn rect() -> Geometry<f64> {
+            let (min, max) = (0.5 + Z14_PX * 16.0, 0.5 + Z14_PX * 240.0);
+            Geometry::Polygon(Polygon::new(
+                LineString::from(vec![(min, min), (max, min), (max, max), (min, max), (min, min)]),
+                vec![],
+            ))
+        }
+        fn render(args: &str, kind: Kind, min_zoom: u32) -> TileGeometries {
+            let config = Arc::new(PlanetilerConfig::from(&Arguments::from_args(&[args])).unwrap());
+            let geom: Geometry<f64> = match kind {
+                Kind::Point => pt(0.5 + Z14_WIDTH / 2.0, 0.5 + Z14_WIDTH / 2.0),
+                Kind::Line => {
+                    ls(&[0.5 + Z14_PX * 16.0, 0.5 + Z14_PX * 16.0, 0.5 + Z14_PX * 240.0, 0.5 + Z14_PX * 240.0])
+                }
+                Kind::Polygon => rect(),
+            };
+            render_geometry_with(&config, geom, kind, |f| {
+                f.set_zoom_range(min_zoom, 14).set_buffer_pixels(4.0);
+            })
+        }
+        fn zooms(tiles: &TileGeometries) -> Vec<u32> {
+            let mut zooms: Vec<u32> = tiles.keys().map(|t| t.z).collect();
+            zooms.sort_unstable();
+            zooms.dedup();
+            zooms
+        }
+
+        for kind in [Kind::Polygon, Kind::Point, Kind::Line] {
+            let mut baseline = render("--skip-zooms=", kind, 12);
+            assert_eq!(vec![12, 13, 14], zooms(&baseline));
+            let skipped = render("--skip-zooms=13", kind, 12);
+            assert_eq!(vec![12, 14], zooms(&skipped));
+            baseline.retain(|t, _| t.z != 13);
+            assert_eq!(baseline, skipped);
+        }
+
+        let mut baseline = render("--skip-zooms=", Kind::Polygon, 10);
+        assert_eq!(vec![10, 11, 12, 13, 14], zooms(&baseline));
+        let skipped = render("--skip-zooms=11,13", Kind::Polygon, 10);
+        assert_eq!(vec![10, 12, 14], zooms(&skipped));
+        baseline.retain(|t, _| t.z != 11 && t.z != 13);
+        assert_eq!(baseline, skipped);
     }
 }

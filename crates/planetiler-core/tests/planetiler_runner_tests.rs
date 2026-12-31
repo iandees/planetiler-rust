@@ -2,6 +2,7 @@
 //! (`testPlanetilerRunner*`, `testPlanetilerMemoryCheck*`, `testReuseFeatureDb`).
 
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -27,7 +28,9 @@ use planetiler_core::reader::remote::cached_range_file::CachedRangeFile;
 use planetiler_core::reader::source_feature::SourceFeature;
 use planetiler_core::testing::in_memory_stream_archive::InMemoryStreamArchive;
 use planetiler_core::testing::stub_downloader::StubDownloader;
-use planetiler_core::testing::{ComparableFeature, get_tile_map_with_compression, get_tile_map_with_format};
+use planetiler_core::testing::{
+    ComparableFeature, assert_passes_archive_check, get_tile_map_with_compression, get_tile_map_with_format,
+};
 use planetiler_core::util::gzip::gunzip;
 use planetiler_core::util::overture_stac::OvertureStac;
 use planetiler_core::value::Value;
@@ -71,6 +74,10 @@ fn read_tiles(
         "proto" | "pbf" => Box::new(InMemoryStreamArchive::from_protobuf(output).unwrap()),
         other => panic!("unsupported {other}"),
     };
+    let metadata_is_required = matches!(format, "mbtiles" | "pmtiles");
+    if metadata_is_required {
+        assert_passes_archive_check(archive.as_ref());
+    }
     let tiles = get_tile_map_with_format(archive.as_ref(), compression, tile_format).unwrap();
     let metadata = archive.metadata().unwrap().map(|m| m.to_map());
     (tiles, metadata)
@@ -406,6 +413,7 @@ impl<F: Fn(&dyn SourceFeature, &mut FeatureCollector<'_>) + Send + Sync> Profile
 
 fn mbtiles_tiles(path: &Path) -> BTreeMap<TileCoord, Vec<ComparableFeature>> {
     let db = Mbtiles::new_read_only_database(path).unwrap();
+    assert_passes_archive_check(&db);
     get_tile_map_with_compression(&db, TileCompression::Gzip).unwrap()
 }
 
@@ -735,13 +743,16 @@ fn test_planetiler_runner_remote_parquet() {
 
 #[test]
 fn test_overture_files_listed_for_bounds_from_osm_file() {
-    for (mode, download_osm) in [
-        ("full", false),
-        ("cached", false),
-        ("streaming", false),
-        ("full", true),
-        ("cached", true),
-        ("streaming", true),
+    for (mode, download_osm, ranges) in [
+        ("full", false, true),
+        ("cached", false, true),
+        ("streaming", false, true),
+        ("full", true, true),
+        ("cached", true, true),
+        ("streaming", true, true),
+        // the bounds come from the header of the downloaded file when the server can't send just the start of it
+        ("full", true, false),
+        ("streaming", true, false),
     ] {
         let temp = tempfile::tempdir().unwrap();
         let local_osm = resource("monaco-latest.osm.pbf");
@@ -751,6 +762,9 @@ fn test_overture_files_listed_for_bounds_from_osm_file() {
         let lookups = Arc::new(Mutex::new(vec![]));
         let downloader = stub_downloader();
         downloader.put(osm_url, &std::fs::read(&local_osm).unwrap());
+        if !ranges {
+            downloader.ignore_ranges();
+        }
 
         let mut planetiler = Planetiler::create(Arguments::from_args(&[
             format!("--tmpdir={}", temp.path().join("data").display()),
@@ -1000,6 +1014,63 @@ fn test_shapefile_source_from_several_urls_reads_named_shapefiles_from_one_zip()
     assert_eq!(1 + 8, ids.len());
 }
 
+/// A copy of natural_earth_shapefiles.zip with more copies of the ocean shapefile in `tools/`, like Natural Earth's full
+/// package has (upstream issue #1743).
+fn natural_earth_zip_with_ocean_copies_in_tools(dir: &Path) -> PathBuf {
+    let path = dir.join("natural_earth_vector.zip");
+    std::fs::copy(resource("natural_earth_shapefiles.zip"), &path).unwrap();
+    let original = std::fs::File::open(resource("natural_earth_shapefiles.zip")).unwrap();
+    let mut archive = zip::ZipArchive::new(original).unwrap();
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+    let mut writer = zip::ZipWriter::new_append(file).unwrap();
+    for copy_dir in ["tools/a", "tools/b"] {
+        for extension in ["shp", "shx", "dbf", "prj", "cpg"] {
+            let mut content = vec![];
+            archive
+                .by_name(&format!("10m_physical/ne_10m_ocean.{extension}"))
+                .unwrap()
+                .read_to_end(&mut content)
+                .unwrap();
+            writer
+                .start_file(format!("{copy_dir}/ne_10m_ocean.{extension}"), zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(&content).unwrap();
+        }
+    }
+    writer.finish().unwrap();
+    path
+}
+
+#[test]
+fn test_shapefile_source_from_several_urls_ignores_duplicates_of_shapefiles_it_does_not_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let zip = natural_earth_zip_with_ocean_copies_in_tools(temp.path());
+    let ids = run_shapefile_multi_url_source(
+        temp.path(),
+        temp.path().join("shapes"),
+        &["https://naciscdn.org/naturalearth/50m/cultural/ne_50m_urban_areas.zip"],
+        &[format!("--shapes-path={}", zip.display())],
+        None,
+    )
+    .unwrap();
+    assert_eq!(8, ids.len());
+}
+
+#[test]
+fn test_shapefile_source_from_several_urls_fails_on_duplicates_of_shapefiles_it_reads() {
+    let temp = tempfile::tempdir().unwrap();
+    let zip = natural_earth_zip_with_ocean_copies_in_tools(temp.path());
+    let error = run_shapefile_multi_url_source(
+        temp.path(),
+        temp.path().join("shapes"),
+        &["https://naciscdn.org/naturalearth/10m/physical/ne_10m_ocean.zip"],
+        &[format!("--shapes-path={}", zip.display())],
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(format!("{} contains more than one ne_10m_ocean.shp", zip.display()), error.to_string());
+}
+
 #[test]
 fn test_shapefile_source_from_several_urls_fails_on_zip_without_those_shapefiles() {
     let temp = tempfile::tempdir().unwrap();
@@ -1024,4 +1095,215 @@ fn test_shapefile_source_from_several_urls_fails_on_zip_without_those_shapefiles
         ),
         error.to_string()
     );
+}
+
+/// Files that `run_sources_from_every_reader` reads: the path under `sources` (also the URL under `http://host/`) and
+/// the test resource it is a copy of.
+const SOURCE_FILES: &[(&str, &str)] = &[
+    ("shapefile.zip", "shapefile.zip"),
+    ("featurecollection.geojson", "featurecollection.geojson"),
+    ("monaco.osm.pbf", "monaco-latest.osm.pbf"),
+    ("geopackage.gpkg.zip", "geopackage.gpkg.zip"),
+    ("boston.parquet", "parquet/boston.parquet"),
+    ("overture/theme=buildings/type=building/boston.parquet", "parquet/boston.parquet"),
+];
+
+/// Runs a source of each type, with OSM in between so there are two groups of sources read together.
+fn run_sources_from_every_reader(temp: &Path, output: &str, together: bool, args: &[&str]) -> PathBuf {
+    let sources = temp.join("sources");
+    let downloader = stub_downloader();
+    for (name, file) in SOURCE_FILES {
+        downloader.put(&format!("http://host/{name}"), &std::fs::read(resource(file)).unwrap());
+    }
+    let mut all_args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    // the parquet files are around Boston, far from Monaco
+    all_args.extend([tmpdir_arg(temp), "--bounds=world".to_string()]);
+    let path = temp.join(output);
+    let mut planetiler = Planetiler::create(Arguments::from_args(&all_args)).unwrap();
+    if together {
+        planetiler.read_sources_together();
+    }
+    let overture = OvertureStac::with_lookup(Arc::new(|_catalog, _theme, _type, _bounds| {
+        Ok(vec!["http://host/overture/theme=buildings/type=building/boston.parquet".to_string()])
+    }));
+    let url = |name: &str| format!("http://host/{name}");
+    planetiler
+        .set_downloader(downloader.downloader())
+        .set_overture_stac(overture)
+        .set_profile(FnProfile(|source, features| {
+            let name = source.source().map(|s| s.to_string()).unwrap_or_default();
+            if name != "osm" || source.has_tag("name") {
+                features.centroid("features").set_zoom_range(14, 14).set_attr("source", name);
+            }
+        }))
+        .add_shapefile_source_with_url("shapefile", sources.join("shapefile.zip"), Some(&url("shapefile.zip")))
+        .unwrap()
+        .add_geojson_source(
+            "geojson",
+            sources.join("featurecollection.geojson"),
+            Some(&url("featurecollection.geojson")),
+        )
+        .unwrap()
+        .add_osm_source_with_url("osm", sources.join("monaco.osm.pbf"), Some(&url("monaco.osm.pbf")))
+        .unwrap()
+        .add_geopackage_source(
+            None,
+            "geopackage",
+            sources.join("geopackage.gpkg.zip"),
+            Some(&url("geopackage.gpkg.zip")),
+        )
+        .unwrap()
+        .add_parquet_source_from_url("parquet", sources.join("boston.parquet"), &url("boston.parquet"))
+        .unwrap()
+        .add_overture_source("overture", "buildings", "building", sources.join("overture"))
+        .unwrap()
+        .set_output(&path)
+        .unwrap();
+    planetiler.run().unwrap();
+    path
+}
+
+#[test]
+fn test_sources_read_together_while_downloading_give_same_output() {
+    for mode in ["full", "cached", "streaming"] {
+        let temp = tempfile::tempdir().unwrap();
+        let download = format!("--download={mode}");
+        let actual = run_sources_from_every_reader(temp.path(), "actual.mbtiles", true, &[&download]);
+        // the way each source used to get read, one at a time from local files
+        let sources = temp.path().join("sources");
+        std::fs::remove_dir_all(&sources).unwrap();
+        for (name, file) in SOURCE_FILES {
+            std::fs::create_dir_all(sources.join(name).parent().unwrap()).unwrap();
+            std::fs::copy(resource(file), sources.join(name)).unwrap();
+        }
+        let expected = run_sources_from_every_reader(temp.path(), "expected.mbtiles", false, &[]);
+
+        let tiles = mbtiles_tiles(&expected);
+        let read: std::collections::BTreeSet<String> =
+            tiles.values().flatten().map(|feature| str_attr(feature, "source")).collect();
+        let all = ["geojson", "geopackage", "osm", "overture", "parquet", "shapefile"];
+        assert_eq!(all.map(String::from).to_vec(), read.into_iter().collect::<Vec<_>>(), "{mode}");
+        assert_eq!(tiles, mbtiles_tiles(&actual), "{mode}");
+    }
+}
+
+/// Records when features of each source are processed and when each source is finished.
+struct EventProfile(Arc<Mutex<Vec<String>>>);
+
+impl Profile for EventProfile {
+    fn process_feature(&self, source: &dyn SourceFeature, _features: &mut FeatureCollector<'_>) {
+        self.0.lock().push(format!("process {}", source.source().unwrap_or_default()));
+    }
+
+    fn finish(
+        &self,
+        source_name: &str,
+        _factory: &planetiler_core::feature_collector::Factory,
+        _next: &mut planetiler_core::profile::FeatureConsumer<'_>,
+    ) {
+        self.0.lock().push(format!("finish {source_name}"));
+    }
+}
+
+#[test]
+fn test_read_sources_together_and_wait_for_previous_sources() {
+    for (together, wait, sequential) in
+        [(false, false, false), (true, false, false), (true, true, false), (true, false, true)]
+    {
+        let temp = tempfile::tempdir().unwrap();
+        let events = Arc::new(Mutex::new(vec![]));
+        let geojson = resource("featurecollection.geojson");
+        let mut args = vec![tmpdir_arg(temp.path())];
+        if sequential {
+            args.push("--read-sources-sequentially".to_string());
+        }
+        let mut planetiler = Planetiler::create(Arguments::from_args(&args)).unwrap();
+        planetiler.set_profile(EventProfile(events.clone())).add_geojson_source("a", &geojson, None).unwrap();
+        if together {
+            planetiler.read_sources_together();
+        }
+        if wait {
+            planetiler.wait_for_previous_sources();
+        }
+        planetiler
+            .add_geojson_source("b", &geojson, None)
+            .unwrap()
+            .set_output(temp.path().join("output.mbtiles"))
+            .unwrap();
+        planetiler.run().unwrap();
+
+        let events = events.lock();
+        let position = |event: &str| events.iter().position(|e| e == event).unwrap();
+        let last_b = events.iter().rposition(|e| e == "process b").unwrap();
+        if together && !wait && !sequential {
+            // read together with b, so a finishes after b has been processed
+            assert!(position("finish a") > last_b, "{events:?}");
+        } else {
+            assert!(position("finish a") < position("process b"), "{events:?}");
+        }
+    }
+}
+
+#[test]
+fn test_explicit_osm_path_does_not_get_default_area_downloaded_into_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let downloader = stub_downloader();
+    let typo = temp.path().join("typo.osm.pbf");
+    let mut planetiler = Planetiler::create(Arguments::from_args(&[
+        tmpdir_arg(temp.path()),
+        "--download".to_string(),
+        format!("--osm-path={}", typo.display()),
+    ]))
+    .unwrap();
+    planetiler.set_downloader(downloader.downloader()).set_profile(planetiler_core::profile::NullProfile);
+
+    let error =
+        planetiler.add_osm_source_for_area("osm", temp.path().join("sources"), "monaco").err().expect("should fail");
+
+    let expected = format!("{} does not exist. Set --area or --osm-url", typo.display());
+    assert!(error.to_string().contains(&expected), "{error:#}");
+    assert!(downloader.requests().is_empty());
+}
+
+#[test]
+fn test_explicit_osm_path_can_be_downloaded_into_with_explicit_source() {
+    for arg in ["--area=monaco", "--osm-url=http://host/monaco.osm.pbf"] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut planetiler = Planetiler::create(Arguments::from_args(&[
+            tmpdir_arg(temp.path()),
+            "--download".to_string(),
+            format!("--osm-path={}", temp.path().join("custom.osm.pbf").display()),
+            arg.to_string(),
+        ]))
+        .unwrap();
+        planetiler.set_profile(planetiler_core::profile::NullProfile);
+
+        planetiler.add_osm_source_for_area("osm", temp.path().join("sources"), "monaco").unwrap();
+    }
+}
+
+#[test]
+fn test_osm_source_for_area() {
+    let temp = tempfile::tempdir().unwrap();
+    let downloader = stub_downloader();
+    let url = "http://host/monaco.osm.pbf";
+    downloader.put(url, &std::fs::read(resource("monaco-latest.osm.pbf")).unwrap());
+    let mut planetiler = Planetiler::create(Arguments::from_args(&[
+        tmpdir_arg(temp.path()),
+        "--download".to_string(),
+        "--area=rhode island".to_string(),
+        format!("--osm-url={url}"),
+    ]))
+    .unwrap();
+    planetiler
+        .set_downloader(downloader.downloader())
+        .set_profile(planetiler_core::profile::NullProfile)
+        .add_osm_source_for_area("osm", temp.path().join("sources"), "monaco")
+        .unwrap()
+        .set_output(temp.path().join("output.mbtiles"))
+        .unwrap();
+
+    planetiler.run().unwrap();
+
+    assert!(temp.path().join("sources").join("rhode_island.osm.pbf").exists());
 }

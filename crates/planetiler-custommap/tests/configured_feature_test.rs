@@ -1905,3 +1905,26 @@ fn test_in_relation_pass1_keeps_tags_that_are_read() {
         assert_eq!(tags, matched_tags(&Harness::new().load_config(&layers(&extra)), &bus), "{value}");
     }
 }
+
+#[test]
+fn test_include_untagged_osm_nodes() {
+    for (option, expected) in
+        [("", false), ("process_untagged_osm_nodes: false", false), ("process_untagged_osm_nodes: true", true)]
+    {
+        let config = format!(
+            "{option}
+sources:
+  osm:
+    type: osm
+    url: geofabrik:rhode-island
+    local_path: data/rhode-island.osm.pbf
+layers:
+- id: testLayer
+  features:
+  - source: osm
+    geometry: point
+"
+        );
+        assert_eq!(expected, SchemaConfig::load_str(&config).unwrap().process_untagged_osm_nodes(), "{option}");
+    }
+}

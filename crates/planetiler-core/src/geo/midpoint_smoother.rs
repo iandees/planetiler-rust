@@ -40,6 +40,8 @@ impl MidpointSmoother {
         if coords.len() <= 2 {
             return coords.to_vec();
         }
+        // a ring needs 4 points and a line 2, anything smaller has collapsed
+        let min_size = if area { 4 } else { 2 };
         let mut coords = coords.to_vec();
         for _ in 0..self.iters {
             let mut result = MutableCoordinateSequence::with_capacity(coords.len() + 1);
@@ -56,6 +58,9 @@ impl MidpointSmoother {
             } else {
                 result.add_point(coords[last].x, coords[last].y);
             }
+            if result.size() < min_size {
+                return Vec::new();
+            }
             coords = result.into_coords();
         }
         coords
@@ -65,6 +70,10 @@ impl MidpointSmoother {
 impl GeometryTransformer for MidpointSmoother {
     fn transform_coordinates(&mut self, coords: &[Coord<f64>], is_ring: bool) -> Option<Vec<Coord<f64>>> {
         Some(self.smooth_coordinates(coords, is_ring))
+    }
+
+    fn collapsed_polygons_are_empty(&self) -> bool {
+        true
     }
 }
 
@@ -114,6 +123,30 @@ pub(crate) mod tests {
             ("POLYGON((0 0, 10 0, 10 10, 0 10, 0 0))", "POLYGON ((7.5 2.5, 7.5 7.5, 2.5 7.5, 2.5 2.5, 7.5 2.5))"),
         ] {
             check(input, output, 2);
+        }
+    }
+
+    #[test]
+    fn collapsed_rings_and_lines() {
+        // "u" is the next double after 1, so midpoints of edges between 1 and u round onto the same coordinate.
+        for (iters, input, output) in [
+            (1, "POLYGON((1 1, u 1, 1 u, 1 1))", "POLYGON EMPTY"),
+            (2, "POLYGON((1 1, u 1, 1 u, 1 1))", "POLYGON EMPTY"),
+            (1, "POLYGON((1 1, u 1, 1 3, 1 1))", "POLYGON EMPTY"),
+            (1, "POLYGON((0 0, 4 0, 4 4, 0 4, 0 0), (1 1, 1 3, u 1, 1 1))", "POLYGON((2 0, 4 2, 2 4, 0 2, 2 0))"),
+            (1, "POLYGON((1 1, u 1, 1 3, 1 1), (1 1, 1 2, u 1, 1 1))", "POLYGON EMPTY"),
+            (
+                1,
+                "MULTIPOLYGON(((2 2, 6 2, 6 6, 2 6, 2 2)), ((1 1, u 1, 1 u, 1 1)))",
+                "POLYGON((4 2, 6 4, 4 6, 2 4, 4 2))",
+            ),
+            (1, "MULTIPOLYGON(((1 1, u 1, 1 u, 1 1)))", "MULTIPOLYGON EMPTY"),
+            (1, "LINESTRING(1 1, u 1, 1 1)", "LINESTRING EMPTY"),
+            (1, "MULTILINESTRING((0 0, 10 0, 10 10), (1 1, u 1, 1 1))", "LINESTRING(0 0, 5 0, 10 5, 10 10)"),
+        ] {
+            let input = input.replace('u', &1f64.next_up().to_string());
+            let result = MidpointSmoother::new().set_iters(iters).apply(&wkt(&input));
+            assert_eq!(wkt(output), result, "{input}");
         }
     }
 }

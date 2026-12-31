@@ -66,7 +66,7 @@ bench_pmtiles() {
 
 bench_long_long_map() {
   local cfg
-  for cfg in "sparsearray ram" "sparsearray mmap" "array mmap"; do
+  for cfg in "compact ram" "compact mmap" "array mmap"; do
     LLM_CFG="$cfg"
     java_cmd() { echo "$JAVA -cp $JCP $JPKG.LongLongMapBench $LLM_CFG 100000000 8"; }
     rust_cmd() { echo "$RBIN/long_long_map_bench $LLM_CFG 100000000 8"; }

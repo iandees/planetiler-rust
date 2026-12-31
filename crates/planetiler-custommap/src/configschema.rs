@@ -350,6 +350,8 @@ pub struct SchemaConfig {
     pub version: Option<String>,
     #[serde(default)]
     is_overlay: Option<bool>,
+    #[serde(default)]
+    process_untagged_osm_nodes: Option<bool>,
     #[serde(default, deserialize_with = "opt_map")]
     pub sources: IndexMap<String, DataSource>,
     #[serde(default, deserialize_with = "de::opt_value")]
@@ -382,6 +384,10 @@ impl SchemaConfig {
 
     pub fn is_overlay(&self) -> bool {
         self.is_overlay.unwrap_or(false)
+    }
+
+    pub fn process_untagged_osm_nodes(&self) -> bool {
+        self.process_untagged_osm_nodes.unwrap_or(false)
     }
 
     /// Loads a schema from a YAML file (anchors, aliases and `<<` merge keys are supported).

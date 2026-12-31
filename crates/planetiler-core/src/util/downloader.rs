@@ -431,18 +431,29 @@ pub struct ResourceToDownload {
     pub output: PathBuf,
     length: OnceLock<u64>,
     length_done: Done,
+    /// Bytes this run has to fetch, without what earlier runs fetched.
+    bytes_to_fetch: AtomicU64,
+    /// Bytes this run has fetched.
     progress: Counter,
+    /// False for files that are part of a bigger download, which get logged at trace.
+    log_each_file: bool,
 }
 
 impl ResourceToDownload {
     pub fn new(id: &str, url: &str, output: impl Into<PathBuf>) -> Arc<ResourceToDownload> {
+        Self::with_logging(id, url, output.into(), true)
+    }
+
+    fn with_logging(id: &str, url: &str, output: PathBuf, log_each_file: bool) -> Arc<ResourceToDownload> {
         Arc::new(ResourceToDownload {
             id: id.to_string(),
             url: url.to_string(),
-            output: output.into(),
+            output,
             length: OnceLock::new(),
             length_done: Done::new(),
+            bytes_to_fetch: AtomicU64::new(0),
             progress: Counter::new(),
+            log_each_file,
         })
     }
 
@@ -456,9 +467,66 @@ impl ResourceToDownload {
         self.length.get().copied()
     }
 
+    /// Number of bytes this run needs to fetch, without what earlier runs fetched, or 0 while not known.
+    pub fn bytes_to_fetch(&self) -> u64 {
+        self.bytes_to_fetch.load(Ordering::Relaxed)
+    }
+
     fn set_length(&self, length: u64) {
         let _ = self.length.set(length);
         self.length_done.complete(Ok(()));
+    }
+}
+
+/// Logs about one file of a download: at info, or at trace when it is one of many.
+macro_rules! log_file {
+    ($resource:expr, $($arg:tt)*) => {
+        if $resource.log_each_file {
+            tracing::info!($($arg)*)
+        } else {
+            tracing::trace!($($arg)*)
+        }
+    };
+}
+
+/// A download started with [`Downloader::start_all`].
+#[derive(Clone)]
+pub struct Download {
+    resource: Arc<ResourceToDownload>,
+    done: Done,
+}
+
+impl Download {
+    /// Completes when the file is downloaded, or fails if it can't be.
+    pub fn done(&self) -> Done {
+        self.done.clone()
+    }
+
+    /// Short name of what this download is for, usually a source.
+    pub fn id(&self) -> &str {
+        &self.resource.id
+    }
+
+    /// Where this download gets written to.
+    pub fn output(&self) -> &Path {
+        &self.resource.output
+    }
+
+    /// Number of bytes this run needs to fetch, or 0 while not known.
+    pub fn bytes_to_fetch(&self) -> u64 {
+        self.resource.bytes_to_fetch()
+    }
+
+    /// Number of bytes of the file this run has fetched so far.
+    pub fn bytes_downloaded(&self) -> u64 {
+        self.resource.bytes_downloaded().max(0) as u64
+    }
+
+    /// Waits until the size of the file is known, which is soon after the download starts, and returns it (0 if the
+    /// file was already up-to-date).
+    pub fn wait_for_size(&self) -> anyhow::Result<u64> {
+        self.resource.length_done.wait()?;
+        Ok(self.resource.length().unwrap_or(0))
     }
 }
 
@@ -590,7 +658,15 @@ impl Downloader {
     /// `geofabrik:extract-name` as a shortcut to look up a `.osm.pbf` Geofabrik extract URL by partial match on area
     /// name. `output` is where to download the file to.
     pub fn add(&self, id: &str, url: &str, output: impl Into<PathBuf>) -> anyhow::Result<&Downloader> {
-        let url = if let Some(query) = url.strip_prefix("geofabrik:") {
+        let url = self.resolve(url)?;
+        self.inner.to_download.lock().push(ResourceToDownload::new(id, &url, output));
+        Ok(self)
+    }
+
+    /// Returns the URL that the `geofabrik:`, `aws:` or `overture:` shortcut `url` stands for, or `url` itself if it is
+    /// not a shortcut.
+    pub fn resolve(&self, url: &str) -> anyhow::Result<String> {
+        Ok(if let Some(query) = url.strip_prefix("geofabrik:") {
             crate::util::geofabrik::get_download_url(query, self)?
         } else if let Some(query) = url.strip_prefix("aws:") {
             crate::util::aws_osm::AwsOsm::osm_pds().get_download_url(query, self)?
@@ -598,9 +674,54 @@ impl Downloader {
             crate::util::aws_osm::AwsOsm::overture().get_download_url(query, self)?
         } else {
             url.to_string()
-        };
-        self.inner.to_download.lock().push(ResourceToDownload::new(id, &url, output));
-        Ok(self)
+        })
+    }
+
+    /// Starts downloading each `(url, output)` of `files` for `id` in the background, and returns a handle per file to
+    /// follow its progress.
+    ///
+    /// Only fetches the files, or the parts of them, that haven't been fetched yet. `id` and each URL are as in
+    /// [`Downloader::add`]. With more than one file, logs when they start and when all of them have finished instead of
+    /// once per file.
+    pub fn start_all(&self, id: &str, files: Vec<(String, PathBuf)>) -> anyhow::Result<Vec<Download>> {
+        let count = files.len();
+        if count > 1 {
+            tracing::info!("Downloading {count} files for {id}");
+        }
+        // resolve every shortcut before starting any download
+        let resources = files
+            .into_iter()
+            .map(|(url, output)| Ok(ResourceToDownload::with_logging(id, &self.resolve(&url)?, output, count == 1)))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let downloads =
+            resources.into_iter().map(|resource| self.start(resource)).collect::<anyhow::Result<Vec<_>>>()?;
+        if count > 1 {
+            let (all, id) = (downloads.clone(), id.to_string());
+            Done::join_all(downloads.iter().map(Download::done)).on_complete(move |result| {
+                if result.is_ok() {
+                    tracing::info!(
+                        "Finished downloading {count} files for {id} ({}B)",
+                        format::storage(all.iter().map(Download::bytes_downloaded).sum::<u64>() as i64, false)
+                    );
+                }
+            });
+        }
+        Ok(downloads)
+    }
+
+    /// Downloads `resource` on a thread of its own.
+    fn start(&self, resource: Arc<ResourceToDownload>) -> anyhow::Result<Download> {
+        let done = Done::new();
+        let download = Download { resource: resource.clone(), done: done.clone() };
+        let this = self.clone();
+        std::thread::Builder::new().name(format!("download-{}", resource.id)).spawn(move || {
+            crate::util::log_util::set_stage_with_parent(Some("download"), &resource.id);
+            match this.download_if_necessary(&resource) {
+                Ok(()) => done.complete(Ok(())),
+                Err(e) => done.fail(e),
+            };
+        })?;
+        Ok(download)
     }
 
     /// Starts downloading all resources added since the last call in parallel, logging progress until complete.
@@ -612,16 +733,7 @@ impl Downloader {
         }
         let mut dones = vec![];
         for resource in &batch {
-            let done = Done::new();
-            dones.push(done.clone());
-            let (this, resource) = (self.clone(), resource.clone());
-            std::thread::Builder::new().name(format!("download-{}", resource.id)).spawn(move || {
-                crate::util::log_util::set_stage_with_parent(Some("download"), &resource.id);
-                match this.download_if_necessary(&resource) {
-                    Ok(()) => done.complete(Ok(())),
-                    Err(e) => done.fail(e),
-                };
-            })?;
+            dones.push(self.start(resource.clone())?.done);
         }
         // wait for all downloads to finish (even if one fails) before reporting errors
         let all = Done::new();
@@ -650,7 +762,7 @@ impl Downloader {
             let mut size = 0;
             for item in &group {
                 match item.length_done.wait_timeout(self.inner.config.max_http_request_duration()) {
-                    Some(Ok(())) => size += item.length().unwrap_or(0),
+                    Some(Ok(())) => size += item.bytes_to_fetch(),
                     Some(Err(e)) => return Err(e.context(format!("Error getting size of {}", item.url))),
                     None => bail!("Timed out getting size of {}", item.url),
                 }
@@ -680,11 +792,11 @@ impl Downloader {
         match self.download_ranges(resource) {
             Ok(true) => {}
             Ok(false) => {
-                tracing::info!("Finished downloading {} to {}", resource.url, resource.output.display());
+                log_file!(resource, "Finished downloading {} to {}", resource.url, resource.output.display());
             }
             Err(e) if matches!(download_error(&e), Some(DownloadError::RangesNotSupported { .. })) => {
                 self.download_whole_resource(resource)?;
-                tracing::info!("Finished downloading {} to {}", resource.url, resource.output.display());
+                log_file!(resource, "Finished downloading {} to {}", resource.url, resource.output.display());
             }
             Err(e) => return Err(e),
         }
@@ -695,7 +807,7 @@ impl Downloader {
     fn download_ranges(&self, resource: &ResourceToDownload) -> anyhow::Result<bool> {
         let output = &resource.output;
         if CachedRangeFile::is_complete_copy(output, &resource.url, true, self)? {
-            tracing::info!("Skipping {}: {} already up-to-date", resource.id, output.display());
+            log_file!(resource, "Skipping {}: {} already up-to-date", resource.id, output.display());
             resource.set_length(0);
             return Ok(true);
         }
@@ -706,8 +818,8 @@ impl Downloader {
         //    canceled)
         let file = CachedRangeFile::open(output, &resource.url, 0, self)?;
         let missing = file.bytes_missing();
-        // progress of a resumed download continues from what previous runs fetched
-        resource.progress.inc_by(file.length_bytes() as i64 - missing as i64);
+        // progress of a resumed download only counts what is left to fetch
+        resource.bytes_to_fetch.store(missing, Ordering::Relaxed);
         resource.set_length(file.length_bytes());
         let redirect_info =
             if file.url() == resource.url { String::new() } else { format!(" (redirected to {})", file.url()) };
@@ -720,7 +832,7 @@ impl Downloader {
         } else {
             String::new()
         };
-        tracing::info!("Downloading {}{redirect_info} to {}{resume_info}", resource.url, output.display());
+        log_file!(resource, "Downloading {}{redirect_info} to {}{resume_info}", resource.url, output.display());
         self.inner.disk_space_check.add_disk(Some(output), missing, &resource.id);
         self.inner.disk_space_check.check_against_limits(self.inner.config.force, false)?;
         let counter = resource.progress.clone();
@@ -753,6 +865,7 @@ impl Downloader {
                 let version = response.version();
                 // servers that stream generated content may not send a Content-Length, so progress gets logged
                 // without a total
+                resource.bytes_to_fetch.store(version.length.max(0) as u64, Ordering::Relaxed);
                 resource.set_length(version.length.max(0) as u64);
                 let file = CachedRangeFile::create(&resource.output, &version)?;
                 let result = (|| {
@@ -1384,9 +1497,33 @@ mod tests {
         assert_eq!(contents, std::fs::read(&dest).unwrap());
         let tail_start = contents.len() - (1 << 20);
         assert_eq!(some(&["bytes=0-0", &format!("bytes=1000-{}", tail_start - 1)]), ranges(&downloader));
-        // progress counts the whole file, starting from the bytes fetched before
+        // progress only counts what this run fetches
+        let fetched = (tail_start - 1000) as u64;
         assert_eq!(Some(contents.len() as u64), resource.length());
-        assert_eq!(contents.len() as i64, resource.bytes_downloaded());
+        assert_eq!(fetched, resource.bytes_to_fetch());
+        assert_eq!(fetched as i64, resource.bytes_downloaded());
+    }
+
+    #[test]
+    fn start_all_counts_only_missing_bytes() {
+        let downloader = StubDownloader::new(config());
+        downloader.put("http://one", RANGE_BYTES);
+        downloader.put("http://two", b"abc");
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (dir.path().join("one"), dir.path().join("two"));
+        download(&downloader, "http://one", &one).unwrap();
+
+        let files = vec![("http://one".to_string(), one), ("http://two".to_string(), two.clone())];
+        let downloads = downloader.start_all("id", files).unwrap();
+        for download in &downloads {
+            download.done().wait().unwrap();
+        }
+
+        // opening the second file fetched its first byte
+        assert_eq!(vec![0, 2], downloads.iter().map(Download::bytes_to_fetch).collect::<Vec<_>>());
+        assert_eq!(vec![0, 2], downloads.iter().map(Download::bytes_downloaded).collect::<Vec<_>>());
+        assert_eq!(3, downloads[1].wait_for_size().unwrap());
+        assert_eq!(b"abc".to_vec(), std::fs::read(two).unwrap());
     }
 
     #[test]

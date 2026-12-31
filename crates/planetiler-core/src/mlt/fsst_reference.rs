@@ -210,11 +210,19 @@ impl JavaPriorityQueue {
 struct Counters {
     count1: Vec<i32>,
     count2: Vec<i32>,
+    pairs_in_use: Vec<usize>,
 }
 
 impl Counters {
     fn new() -> Counters {
-        Counters { count1: vec![0; 512], count2: vec![0; 512 * 512] }
+        Counters { count1: vec![0; 512], count2: vec![0; 512 * 512], pairs_in_use: Vec::new() }
+    }
+
+    fn count2_inc(&mut self, pair: usize) {
+        if self.count2[pair] == 0 {
+            self.pairs_in_use.push(pair);
+        }
+        self.count2[pair] += 1;
     }
 }
 
@@ -391,11 +399,11 @@ impl SymbolTableBuilder {
                 weight += if code2 < 256 { 2 } else { 1 };
                 if second_pass {
                     // consider the symbol that is the concatenation of the two last symbols
-                    counters.count2[(code1 << 9) | code2] += 1;
+                    counters.count2_inc((code1 << 9) | code2);
                     // as an alternative, consider just extending with the next byte..
                     if symbol2.len() > 1 {
                         // ..but do not count single byte extensions doubly
-                        counters.count2[(code1 << 9) | text[start] as usize] += 1;
+                        counters.count2_inc((code1 << 9) | text[start] as usize);
                     }
                 }
                 code1 = code2;
@@ -428,16 +436,16 @@ impl SymbolTableBuilder {
             // [de]compression speed
             let multiplier: i64 = if s1.len() == 1 { 8 } else { 1 };
             add_or_inc(&mut cands, s1, multiplier * cnt1 as i64, if last_pass && !sampled { 1 } else { min_count });
-            // don't need pair-wise counts for last pass to just encode the data
-            if last_pass || s1.len() == MAX_SYMBOL_LENGTH {
-                continue;
-            }
-            let row = &counters.count2[pos1 << 9..(pos1 << 9) + max];
-            for (pos2, &cnt2) in row.iter().enumerate() {
-                if cnt2 < min_count as i32 {
+        }
+        // don't need pair-wise counts for last pass to just encode the data
+        if !last_pass {
+            for &pair in &counters.pairs_in_use {
+                let s1 = self.symbols[pair >> 9];
+                let cnt2 = counters.count2[pair];
+                if s1.len() == MAX_SYMBOL_LENGTH || cnt2 < min_count as i32 {
                     continue;
                 }
-                add_or_inc(&mut cands, Symbol::concat(&s1, &self.symbols[pos2]), cnt2 as i64, min_count);
+                add_or_inc(&mut cands, Symbol::concat(&s1, &self.symbols[pair & 511]), cnt2 as i64, min_count);
             }
         }
 

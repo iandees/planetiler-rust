@@ -7,6 +7,7 @@
 //! - `bench <in.mbtiles> <step> [options as for encode]`: decodes every `step`-th tile up front, then times only the
 //!   MLT encoding (with layer stats, like `TileArchiveWriter`) of those tiles on one thread (for profiling).
 //! - `compare <a.bin> <b.bin>`: compares two such files tile by tile: identical bytes, or decoded contents.
+//! - `dump <in.mbtiles> <out.dump>`: writes the MLT encoder input of every tile, for `MltReference.java encode`.
 //! - `decode <tiles.bin>`: prints one line per decoded feature in the format of `MltReference.java decode`
 //!   (normalize Java's `Integer`/`Long` type names to `Int` before diffing).
 
@@ -325,6 +326,60 @@ fn decode(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Per tile: `z`, `x`, `y`, layer count; per layer: name, feature count; per feature: ID (-1 if none), WKT geometry in
+/// extent coordinates, property count, then key, type and value text. Integers are big-endian and strings are prefixed
+/// with their length in bytes.
+fn dump(args: &[String]) -> anyhow::Result<()> {
+    fn string(out: &mut impl Write, s: &str) -> std::io::Result<()> {
+        out.write_all(&(s.len() as u32).to_be_bytes())?;
+        out.write_all(s.as_bytes())
+    }
+    let db = Mbtiles::new_read_only_database(Path::new(&args[0]))?;
+    let mut tiles: Vec<_> = db.get_all_tiles()?.collect::<anyhow::Result<Vec<_>>>()?;
+    tiles.sort_by_key(|t| (t.coord.z, t.coord.x, t.coord.y));
+    let mut out = BufWriter::new(std::fs::File::create(&args[1])?);
+    for tile in &tiles {
+        let features = vector_tile::decode(&planetiler_core::util::gzip::gunzip(&tile.bytes)?)?;
+        let mut by_layer: indexmap::IndexMap<String, Vec<vector_tile::Feature>> = indexmap::IndexMap::new();
+        for f in features {
+            by_layer.entry(f.layer.clone()).or_default().push(f);
+        }
+        let mut vt = VectorTile::new();
+        for (layer, features) in &by_layer {
+            vt.add_layer_features(layer, features);
+        }
+        let input = vt.to_mlt_input(None);
+        for v in [tile.coord.z, tile.coord.x, tile.coord.y, input.layers.len() as u32] {
+            out.write_all(&v.to_be_bytes())?;
+        }
+        for layer in &input.layers {
+            string(&mut out, &layer.name)?;
+            out.write_all(&(layer.features.len() as u32).to_be_bytes())?;
+            for f in &layer.features {
+                out.write_all(&f.id.unwrap_or(-1).to_be_bytes())?;
+                string(&mut out, &wkt(&f.geometry))?;
+                out.write_all(&(f.properties.len() as u32).to_be_bytes())?;
+                for (k, v) in &f.properties {
+                    let (kind, text) = match v {
+                        Value::String(s) => ("s", s.to_string()),
+                        Value::Int(i) => ("i", i.to_string()),
+                        Value::Bool(b) => ("b", b.to_string()),
+                        Value::Float(f) => ("f", f.to_string()),
+                        Value::Double(d) => ("d", d.to_string()),
+                        other => anyhow::bail!("unexpected value {other:?}"),
+                    };
+                    string(&mut out, k)?;
+                    string(&mut out, kind)?;
+                    string(&mut out, &text)?;
+                }
+            }
+        }
+    }
+    out.flush()?;
+    eprintln!("dumped {} tiles", tiles.len());
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -332,6 +387,7 @@ fn main() -> anyhow::Result<()> {
         Some("compare") => compare(&args[1..]),
         Some("bench") => bench(&args[1..]),
         Some("decode") => decode(&args[1..]),
-        _ => anyhow::bail!("usage: mlt_reference encode|bench|compare|decode ..."),
+        Some("dump") => dump(&args[1..]),
+        _ => anyhow::bail!("usage: mlt_reference encode|bench|compare|decode|dump ..."),
     }
 }
