@@ -453,6 +453,12 @@ port writes features straight to `ExternalMergeSort` chunk files without that st
   - `addParquetSource(name, paths, hive_partitioning, get_id, get_layer)`:
     `ParquetReader::with_options(name, stats, get_id, get_layer, hive_partitioning).process(&paths, writer, config,
     profile)` (filters files/row groups with `profile.cares_about`).
+- Reading sources together (upstream #1694): `reader::source_reader::SourceReader` is Java's `SourceReader`
+  (`when_ready`, `read`, `progress`, `queue_capacity`, `load_balancing`, `close`), `FileSource` is the reader for the
+  `SimpleReader` formats, `ParquetReader::source` / `remote_source` for parquet, and
+  `source_feature_processor::process_sources` runs any number of them through one pipeline. Differences from Java: no
+  semaphore (there are no virtual threads: `min(sources, threads)` read threads each take the next source), and the
+  processor bounds-checks simple features in the process threads.
 - `ParquetFeature` implements `SourceFeature` itself (owns a `SourceFeatureBase`) instead of being converted to a
   `SimpleFeature`: WKB/WKT decoding stays lazy so features a profile rejects by tags never parse their geometry, and
   nothing is copied. `vector_tile_feature_id` now uses `wrapping_mul` (Java `long` overflow semantics; parquet IDs are
@@ -526,7 +532,7 @@ port writes features straight to `ExternalMergeSort` chunk files without that st
   group pruning via statistics (`can_drop`) and row filtering (`evaluate`); IDs use the same fnv1a hashes as Java.
   `ParquetFeature` implements `WithTags` and `SourceFeature` and has `into_reader_feature()`.
 
-### Downloads and remote range files (upstream #1662, #1665, #1667, #1670, #1675)
+### Downloads and remote range files (upstream #1662, #1665, #1667, #1670, #1675, #1694, #1695)
 
 - `util::downloader::Downloader` is the Java rewrite: one shared (cheaply `Clone`-able) instance makes every
   request through a `Transport` (Java overrides `sendOverNetwork`; `UreqTransport` is the real one,
@@ -546,11 +552,18 @@ port writes features straight to `ExternalMergeSort` chunk files without that st
 - Parquet: `ParquetInputFile::with_range_file` reads through a `RangeFile` via `RangeInputFile` (a parquet `ChunkReader`);
   each row group is one `read_later` span that `Block::start_fetch_if_necessary` starts, and `ParquetReader` orders
   blocks with `in_completion_order` (`look_ahead_blocks`) when any file is remote. `ParquetReader::process_remote`
-  opens all files on threads.
+  opens all files on threads. Row groups that aren't prefetched don't get read ahead past their end, so a cache that
+  has every range a run needs makes no requests.
+- Reusing a partial cache (upstream #1695): without `--refresh-sources`,
+  `CachedRangeFile::open_refreshing_only_if_needed` makes no request if the footer is cached;
+  `connect_if_unchanged` checks the version before the first missing range, and a changed file fails reads and is
+  deleted on close (`ParquetReader` then reopens it). Overture saves each `theme`/`type` file list in
+  `stac-lookup.json` (same format as Java's) and reuses it for any bounds unless refreshing.
 - `Planetiler`: `--download=false|cached|streaming|full` (`true` is `cached`) and per-source `--download-<name>`;
   `add_parquet_source_from_url(name, path, url)` (Java `addParquetSource(name, path, url)`); Overture sources read with
-  range requests in `cached`/`streaming` mode and list their files for the final map bounds, so `download()` runs in
-  two phases when the bounds come from an `.osm.pbf` that is downloaded (`needs_bounds`). `reuse_featuredb` saves
+  range requests in `cached`/`streaming` mode and list their files for the final map bounds, so when those come from an
+  `.osm.pbf` that is still downloading, `run()` reads just its header with a range request, and waits for the whole
+  download only if that isn't enough. `reuse_featuredb` saves
   the bounds and OSM header metadata in `<feature.db>.sources` next to the feature DB. `set_downloader` and
   `set_overture_stac` (`OvertureStac::with_lookup`) are for tests. Invalid `--download-<name>` values are reported when
   `run()` starts since the `add_*` methods that read them don't return `Result`s.
@@ -810,7 +823,7 @@ let mut p = Planetiler::create(arguments)?;             // reads tmpdir/temp_* p
 p.set_default_languages(&LANGS)
     .fetch_wikidata_name_translations("data/sources/wikidata_names.json")?
     .set_profile_provider(|p| Ok(Arc::new(MyProfile::new(p.translations(), p.config().clone(), p.stats().clone()))))
-    .add_osm_source_with_url("osm", "data/sources/monaco.osm.pbf", Some("geofabrik:monaco"))?
+    .add_osm_source_for_area("osm", "data/sources", "monaco")?  // or add_osm_source_with_url(name, path, url)
     .add_shapefile_source_with_projection(Some("EPSG:3857"), "lakes", "lakes.shp.zip", Some(url))?
     .add_natural_earth_source("ne", "ne.sqlite.zip", Some(url))?
     .add_geopackage_source(None, "gpkg", "x.gpkg", None)?
@@ -821,6 +834,11 @@ p.set_default_languages(&LANGS)
     .overwrite_output("data/output.mbtiles")?;          // or set_output / set_output_with_argument("mbtiles", ..)
 p.run()?;
 ```
+- Sources are processed in the order added while later ones still download (upstream #1694).
+  `read_sources_together()` reads the sources added after it in one pipeline, `wait_for_previous_sources()` makes the
+  next source wait for all earlier ones, and `--read-sources-sequentially` turns grouping off.
+  `add_lazy_download` was removed: downloads start when `run()` does, and Overture lists its files when the source
+  opens.
 - Builder methods that read arguments or can fail return `anyhow::Result<&mut Self>`; Java overloads became
   `_with_url` / `_with_projection` variants or `Option` parameters. `set_profile(impl Profile)`, `set_profile_arc`,
   `set_profile_provider(FnOnce(&mut Planetiler) -> Result<Arc<dyn Profile>>)` (constructed at `run()` like Java).
@@ -830,7 +848,7 @@ p.run()?;
   prepared, and (with `--reuse_featuredb`) its string encoders/chunk manifest are saved under `feature.db/`.
 - `run()` mirrors Java: version/help, `--tests=<yml>` (`java_profile_validator::validate`; returns an error when a
   case fails instead of exiting 1), output exists/`--force`/`--append` checks, multi-writer index files, cleanup of
-  tmp files, downloads (lazy overture STAC resolution on a background thread), `download_osm_tile_weights`, input
+  tmp files, downloads (started in the background), `download_osm_tile_weights`, input
   existence, wikidata fetch/load, disk + memory checks (`ResourceUsage`, fail unless `--force`), bounds from the OSM
   header then `OsmNodeBoundsProvider` (`--osm_parse_node_bounds` skips the header), stages, `free_<name>_after_read`,
   `TileArchiveWriter`, summary. `--help`/`--version` return `Ok(())` (Java calls `System.exit(0)`).

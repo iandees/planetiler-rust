@@ -123,8 +123,9 @@ pub fn open_local(path: &Path) -> anyhow::Result<Arc<dyn RangeFile>> {
 /// from `url` with range requests according to `mode` otherwise, fetching its last `tail_bytes` bytes with the
 /// request that opens it (see [`HttpRangeFile::open`]).
 ///
-/// With `refresh`, a complete local copy that a previous [`DownloadMode::Cached`] run fetched gets replaced if the
-/// remote file changed since then. If the server does not support range requests, the whole file gets downloaded to
+/// A partial local copy that a previous [`DownloadMode::Cached`] run fetched opens without a request (see
+/// [`CachedRangeFile::open_refreshing_only_if_needed`]). With `refresh`, it and a complete local copy get replaced if
+/// the remote file changed since then. If the server does not support range requests, the whole file gets downloaded to
 /// `path` first.
 ///
 /// # Errors
@@ -147,8 +148,12 @@ pub fn open(
         }
         if mode == DownloadMode::Streaming {
             Ok(Arc::new(HttpRangeFile::open(downloader, url, tail_bytes)?))
-        } else {
+        } else if refresh {
+            // check the remote version against local upfront and download a new version if changed
             Ok(Arc::new(CachedRangeFile::open(path, url, tail_bytes, downloader)?))
+        } else {
+            // check the remote version later, only if more bytes are needed
+            Ok(Arc::new(CachedRangeFile::open_refreshing_only_if_needed(path, url, tail_bytes, downloader)?))
         }
     })();
     match result {

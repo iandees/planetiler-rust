@@ -362,14 +362,13 @@ mod cached {
         let mut f = Fixture::new();
         f.file.read(10, 100).unwrap();
         f.reopen();
-        // only checks that the remote file didn't change
-        assert_eq!(vec![request("bytes=0-0")], f.downloader.requests());
         assert_reads(f.file.as_ref(), 10, 100);
         assert_reads(f.file.as_ref(), 3_000_000 - 100, 100);
-        assert_eq!(1, f.downloader.requests().len());
+        assert!(f.downloader.requests().is_empty(), "cached ranges need no requests");
 
         assert_reads(f.file.as_ref(), 0, 200);
-        assert_eq!(2, f.downloader.requests().len());
+        // checks that the remote file didn't change, then fetches the missing range
+        assert_eq!(vec!["bytes=0-0", "bytes=0-199"], ranges(&f.downloader));
     }
 
     #[test]
@@ -380,8 +379,56 @@ mod cached {
         changed[20] = 1;
         f.downloader.put(URL, &changed);
         f.reopen();
+        let cached = f.file.as_any().downcast_ref::<CachedRangeFile>().unwrap();
+        assert!(!cached.connect_if_unchanged().unwrap());
+        let error = f.file.read(0, 200).unwrap_err();
+        assert!(matches!(data_error(&error), Some(DownloadError::RemoteFileChanged { .. })), "{error:#}");
+
+        // closing the stale cache deletes it, so opening it again starts over
+        f.reopen();
         assert_eq!(changed[10..110].to_vec(), f.file.read(10, 100).unwrap());
-        assert_eq!(2, f.downloader.requests().len());
+    }
+
+    #[test]
+    fn refresh_checks_partial_cache_when_opened() {
+        let mut f = Fixture::new();
+        f.file.read(10, 100).unwrap();
+        f.file.close().unwrap();
+        f.downloader.clear_requests();
+        f.file = range_file::open(&f.path, URL, TAIL_BYTES, DownloadMode::Cached, true, &f.downloader).unwrap();
+        assert_eq!(vec!["bytes=0-0"], ranges(&f.downloader));
+        assert_reads(f.file.as_ref(), 10, 100);
+        assert_eq!(1, f.downloader.requests().len());
+    }
+
+    #[test]
+    fn opens_eagerly_when_tail_was_not_recorded() {
+        let mut f = Fixture::new();
+        f.file.read(10, 100).unwrap();
+        f.file.close().unwrap();
+        // like a run killed before its first sync
+        std::fs::write(CachedRangeFile::ranges_path(&f.path), "").unwrap();
+        let mut changed = contents_3mb();
+        changed[3_000_000 - 1] ^= 1;
+        f.downloader.put(URL, &changed);
+        f.downloader.clear_requests();
+
+        f.file = range_file::open(&f.path, URL, TAIL_BYTES, DownloadMode::Cached, false, &f.downloader).unwrap();
+
+        assert_eq!(vec!["bytes=0-0"], ranges(&f.downloader), "checks the version when opened");
+        // and starts over since it changed
+        assert_eq!(changed[3_000_000 - 10..].to_vec(), f.file.read(3_000_000 - 10, 10).unwrap());
+    }
+
+    #[test]
+    fn plans_missing_ranges_of_reused_cache_without_connecting() {
+        let mut f = Fixture::new();
+        f.file.read(10, 100).unwrap();
+        f.reopen();
+        assert!(!f.file.needs_fetch(20, 50));
+        assert!(f.file.needs_fetch(0, 210));
+        assert_eq!(vec![range(0, 210)], f.file.plan_fetch(&[range(0, 210)]).http_requests);
+        assert!(f.downloader.requests().is_empty());
     }
 
     #[test]
@@ -439,7 +486,7 @@ mod cached {
         std::fs::write(CachedRangeFile::ranges_path(&f.path), ranges).unwrap();
         f.reopen();
         assert_reads(f.file.as_ref(), 10, 100);
-        assert_eq!(1, f.downloader.requests().len());
+        assert!(f.downloader.requests().is_empty());
     }
 
     #[test]
@@ -448,8 +495,8 @@ mod cached {
         f.file.read(10, 100).unwrap();
         f.reopen();
         f.file.read(10, 100).unwrap();
-        assert_eq!(1, f.file.bytes_fetched(), "only the validation request");
-        assert_eq!(1, f.file.requests_made());
+        assert_eq!(0, f.file.bytes_fetched());
+        assert_eq!(0, f.file.requests_made());
         f.file.read(200, 100).unwrap();
         assert_eq!(101, f.file.bytes_fetched());
         assert_eq!(2, f.file.requests_made());
@@ -494,7 +541,7 @@ mod cached {
         reads[1].get().unwrap();
         f.reopen();
         assert_reads(f.file.as_ref(), 0, 200_500);
-        assert_eq!(1, f.downloader.requests().len(), "only the validation request");
+        assert!(f.downloader.requests().is_empty());
     }
 
     #[test]

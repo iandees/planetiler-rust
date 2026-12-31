@@ -21,12 +21,21 @@ pub struct RangeInputFile {
     /// A row group fetched ahead of time and its offset in the file, so parquet's reads of its column chunks don't
     /// each go to the file.
     prefetched: Option<(u64, Bytes)>,
+    /// Sequential reads of bytes before this offset don't read ahead past it.
+    read_ahead_end: u64,
 }
 
 impl RangeInputFile {
     /// Reads from `file`, using `prefetched` (the offset in the file of its first byte and the bytes) where possible.
     pub fn new(file: Arc<dyn RangeFile>, length: u64, prefetched: Option<(u64, Bytes)>) -> RangeInputFile {
-        RangeInputFile { file, length, prefetched }
+        RangeInputFile { file, length, prefetched, read_ahead_end: length }
+    }
+
+    /// Stops reading ahead at `end`, the end of the bytes that are going to be read, so a partial local copy of a
+    /// remote file that has all of them needs no request for what comes after.
+    pub fn with_read_ahead_end(mut self, end: u64) -> RangeInputFile {
+        self.read_ahead_end = end.min(self.length);
+        self
     }
 
     /// Reads from `file` with nothing prefetched.
@@ -96,7 +105,12 @@ impl Read for RangeReader {
             self.buffer = match self.input.prefetched_from(self.position) {
                 Some(prefetched) => prefetched,
                 None => {
-                    let length = READ_AHEAD_BYTES.max(out.len() as u64).min(self.input.length - self.position);
+                    let end = if self.position < self.input.read_ahead_end {
+                        self.input.read_ahead_end
+                    } else {
+                        self.input.length
+                    };
+                    let length = READ_AHEAD_BYTES.max(out.len() as u64).min(end - self.position);
                     self.input.read_bytes(self.position, length as usize).map_err(std::io::Error::other)?
                 }
             };

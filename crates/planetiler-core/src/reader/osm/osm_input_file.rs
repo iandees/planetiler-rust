@@ -20,6 +20,10 @@ use crate::reader::osm::pbf_decoder;
 
 const MAX_HEADER_SIZE: usize = 64 * 1024;
 
+/// How many bytes from the start of an `.osm.pbf` file to read for [`OsmInputFile::parse_header`]: header blocks are a
+/// few KB, so this is plenty for any file planetiler has seen.
+pub const FILE_PREFIX_BYTES: u64 = 64 * 1024;
+
 /// An OSM `.osm.pbf` input file.
 #[derive(Clone, Debug)]
 pub struct OsmInputFile {
@@ -78,6 +82,20 @@ impl OsmInputFile {
         let mut blob = vec![0u8; header.datasize.max(0) as usize];
         reader.read_exact(&mut blob)?;
         pbf_decoder::decode_header(&blob)
+    }
+
+    /// Returns the header block parsed from `file_prefix`, the first bytes of an `.osm.pbf` file, or `None` if it does
+    /// not hold the whole header block.
+    pub fn parse_header(file_prefix: &[u8]) -> anyhow::Result<Option<OsmHeader>> {
+        let Some((length, rest)) = file_prefix.split_first_chunk::<4>() else { return Ok(None) };
+        let header_size = u32::from_be_bytes(*length) as usize;
+        if header_size > MAX_HEADER_SIZE {
+            bail!("Header longer than 64 KiB");
+        }
+        let Some((header, rest)) = rest.split_at_checked(header_size) else { return Ok(None) };
+        let header = BlobHeader::decode(header).context("Unable to parse blob header")?;
+        let Some(blob) = rest.get(..header.datasize.max(0) as usize) else { return Ok(None) };
+        pbf_decoder::decode_header(blob).map(Some)
     }
 
     /// Returns a block source that iterates through the blocks of this file.
@@ -361,6 +379,19 @@ mod tests {
                 assert_eq!(255, c.rels, "rels pass {pass}");
                 assert_eq!(Some(&Info::new(0, 1647347498, 0, 8, "")), c.node.as_ref().and_then(|n| n.info.as_ref()));
             }
+        }
+    }
+
+    #[test]
+    fn test_parse_header_from_file_prefix() {
+        let file = resource("monaco-latest.osm.pbf");
+        let bytes = std::fs::read(&file).unwrap();
+        assert_eq!(
+            Some(OsmInputFile::new(&file, false).get_header().unwrap()),
+            OsmInputFile::parse_header(&bytes[..FILE_PREFIX_BYTES as usize]).unwrap()
+        );
+        for length in [0, 3, 4, 20, 100] {
+            assert_eq!(None, OsmInputFile::parse_header(&bytes[..length]).unwrap(), "{length}");
         }
     }
 
