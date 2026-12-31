@@ -41,6 +41,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml = "0.9"
 shapefile = "0.9"
+encoding_rs = "0.8"
+oem_cp = "2"
 parquet = "60"
 bytes = "1"
 arrow = "60"

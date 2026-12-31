@@ -17,9 +17,9 @@ In addition to Planetiler itself, this repository contains Rust ports or copies 
   simplifier, buffer/offset-curve builder (`geo/buffer/`), CascadedPolygonUnion, Polygonizer, IsValidOp, InteriorPoint,
   Centroid, MaximumInscribedCircle, LineMerger, RobustLineIntersector, double-double orientation predicates and
   normalization (`crates/planetiler-core/src/geo/`).
-- [MapLibre Tile (MLT)](https://github.com/maplibre/maplibre-tile-spec) Java encoder `org.maplibre:mlt` 0.0.10
+- [MapLibre Tile (MLT)](https://github.com/maplibre/maplibre-tile-spec) Java encoder `org.maplibre:mlt` 0.0.13
   (Apache License 2.0) (`crates/planetiler-core/src/mlt/`), including its use of:
-  - [JavaFastPFOR](https://github.com/lemire/JavaFastPFOR) 0.3.10 (Apache License 2.0)
+  - [JavaFastPFOR](https://github.com/lemire/JavaFastPFOR) 0.3.16 (Apache License 2.0)
   - the pure-Java FSST encoder from maplibre-tile-spec (Apache License 2.0), after
     [FSST](https://github.com/cwida/fsst) (MIT License)
   - [earcut4j](https://github.com/earcut4j/earcut4j) 3.0.0 (ISC License), after

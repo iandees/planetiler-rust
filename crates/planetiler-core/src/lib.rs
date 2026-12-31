@@ -1,6 +1,7 @@
 //! Rust port of [Planetiler](https://github.com/onthegomap/planetiler).
 
 pub mod archive;
+pub mod check;
 pub mod collection;
 pub mod config;
 pub mod expression;

@@ -57,6 +57,8 @@ roaring.workspace = true
 icu_experimental.workspace = true
 icu_properties.workspace = true
 any_ascii.workspace = true
+encoding_rs.workspace = true
+oem_cp.workspace = true
 
 [build-dependencies]
 prost-build.workspace = true

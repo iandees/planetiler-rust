@@ -1,3 +1,4 @@
+mod dbf_charset;
 pub mod geo_package_reader;
 pub mod geojson;
 pub mod json_conversion;
@@ -12,6 +13,7 @@ pub mod simple_feature;
 pub mod simple_reader;
 pub mod source_feature;
 pub mod source_feature_processor;
+pub mod source_reader;
 pub mod structs;
 pub mod with_geometry_type;
 pub mod with_tags;
