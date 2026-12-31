@@ -503,6 +503,49 @@ fn test_osm_line_in_relation() {
     );
 }
 
+#[test]
+fn test_osm_point_in_relation() {
+    let results = run_with_osm_elements(
+        &[("threads", "1")],
+        vec![
+            node_with_tags(1, 0.0, 0.0, tags! {"attr" => "value1"}),
+            node_with_tags(2, get_world_lat(0.25), get_world_lon(0.25), tags! {"attr" => "value2"}),
+            relation(3, tags! {"name" => "relation name"}, vec![Member::new(OsmElementType::Node, 2, "stop")]),
+        ],
+        |rel| {
+            Some(vec![Arc::new(TestRelationInfo { id: rel.id, name: get_string(&rel.tags, "name") })
+                as Arc<dyn OsmRelationInfo>])
+        },
+        |source, features| {
+            let relation_infos = source.relation_info::<TestRelationInfo>();
+            let first = relation_infos.first();
+            if source.is_point() {
+                features
+                    .point("layer")
+                    .set_zoom_range(0, 0)
+                    .inherit_attr_from_source("attr")
+                    .set_attr("relname", first.and_then(|d| d.relation.name.clone()))
+                    .set_attr("relrole", first.map(|d| d.role.to_string()));
+            }
+        },
+    )
+    .unwrap();
+
+    assert_submap_unordered(
+        &tile_map([(
+            (0, 0, 0),
+            vec![
+                feature(new_point(128.0, 128.0), tags! {"attr" => "value1"}),
+                feature(
+                    new_point(64.0, 64.0),
+                    tags! {"attr" => "value2", "relname" => "relation name", "relrole" => "stop"},
+                ),
+            ],
+        )]),
+        &results.tiles,
+    );
+}
+
 #[derive(Default)]
 struct PreprocessProfile {
     nodes1: Mutex<HashMap<i64, i64>>,

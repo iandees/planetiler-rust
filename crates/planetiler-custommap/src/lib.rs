@@ -19,6 +19,8 @@ pub mod configured_map_main;
 pub mod configured_profile;
 pub mod contexts;
 pub mod expression;
+pub mod in_relation;
+pub mod relation_tag_usage;
 pub mod samples;
 pub mod source;
 pub mod tag_value_producer;

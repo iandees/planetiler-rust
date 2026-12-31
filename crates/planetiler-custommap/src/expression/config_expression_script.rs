@@ -83,6 +83,7 @@ impl ConfigExpressionScript {
         let expr = stdlib::compile(string).map_err(|e| ParseException::parsing(string, e))?;
         stdlib::check_references(&expr, environment)
             .map_err(|name| ParseException::parsing(string, format!("undeclared reference to '{name}'")))?;
+        environment.root().add_relation_script(string, environment);
         Ok(Arc::new(ConfigExpressionScript {
             script_text: string.to_string(),
             expr,
