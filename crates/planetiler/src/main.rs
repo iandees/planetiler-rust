@@ -18,12 +18,16 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod benchmark_mapping;
 
+use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::process::ExitCode;
 
 use anyhow::bail;
 use planetiler_core::config::arguments::Arguments;
 use planetiler_core::util::edit_distance;
+
+/// Where to report bugs.
+const ISSUES_URL: &str = "https://github.com/iandees/planetiler-rust/issues";
 
 type EntryPoint = fn(&[String]) -> anyhow::Result<ExitCode>;
 
@@ -305,7 +309,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match task(&args) {
+    match std::panic::catch_unwind(AssertUnwindSafe(|| task(&args))).unwrap_or_else(|_| {
+        // the panic message has been printed by now
+        Err(anyhow::anyhow!(
+            "planetiler crashed, this may be a bug. Please report it with the logs above to {ISSUES_URL} ({})",
+            version_line()
+        ))
+    }) {
         Ok(code) => code,
         Err(e) => {
             tracing::error!("{e:#}");

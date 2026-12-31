@@ -36,7 +36,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -188,6 +188,21 @@ fn is_retryable(error: &anyhow::Error) -> bool {
     }
     error.chain().any(|cause| {
         cause.is::<io::Error>() || cause.downcast_ref::<SharedError>().is_some_and(|shared| is_retryable(&shared.0))
+    })
+}
+
+/// Returns true if `error` looks like there's no network: a refused connection means the server is there.
+fn looks_offline(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<SharedError>().is_some_and(|shared| looks_offline(&shared.0))
+            || cause.downcast_ref::<io::Error>().is_some_and(|e| {
+                matches!(e.kind(), io::ErrorKind::HostUnreachable | io::ErrorKind::NetworkUnreachable)
+                    || e.to_string().contains("failed to lookup address information")
+                    || matches!(
+                        e.get_ref().and_then(|e| e.downcast_ref::<ureq::Error>()),
+                        Some(ureq::Error::HostNotFound)
+                    )
+            })
     })
 }
 
@@ -559,6 +574,9 @@ struct Inner {
     global_request_limiter: Arc<Semaphore>,
     disk_space_check: ResourceUsage,
     to_download: Mutex<Vec<Arc<ResourceToDownload>>>,
+    /// Set once any server responded, so later connection failures look like a hiccup worth retrying, not being
+    /// offline.
+    reached_network: AtomicBool,
 }
 
 /// A response body that applies the bandwidth limit and frees its request slot when dropped.
@@ -615,6 +633,7 @@ impl Downloader {
                 transport,
                 disk_space_check: ResourceUsage::new("download"),
                 to_download: Mutex::new(vec![]),
+                reached_network: AtomicBool::new(false),
                 config,
             }),
         }
@@ -1058,11 +1077,21 @@ impl Downloader {
         loop {
             let progress_before = progress();
             match attempt() {
-                Ok(result) => return Ok(result),
+                Ok(result) => {
+                    self.inner.reached_network.store(true, Ordering::Relaxed);
+                    return Ok(result);
+                }
                 Err(e) => {
+                    let offline = looks_offline(&e);
+                    if !offline {
+                        self.inner.reached_network.store(true, Ordering::Relaxed);
+                    }
                     let retries_remaining = self.inner.config.http_retries as i64 - retry;
                     if !is_retryable(&e) {
                         return Err(e);
+                    } else if offline && !self.inner.reached_network.load(Ordering::Relaxed) {
+                        // fail fast instead of waiting through the retries
+                        return Err(e.context("Unable to connect, is this machine offline?"));
                     } else if progress() > progress_before {
                         // if we downloaded some bytes then the initial request succeeded and the server closed the
                         // idle connection; in that case, restart the request where we left off and don't count
@@ -1332,6 +1361,22 @@ mod tests {
         let downloader = Downloader::with_transport(config(), 1_000_000, Arc::new(TooBig));
         let error = download(&downloader, "http://url", &dir.path().join("out")).unwrap_err();
         assert!(format!("{error:#}").contains("--force"), "{error:#}");
+    }
+
+    #[test]
+    fn fails_right_away_when_offline() {
+        struct Offline(AtomicU64);
+        impl Transport for Offline {
+            fn send(&self, _: &Request) -> io::Result<Response> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(io::Error::other(ureq::Error::HostNotFound))
+            }
+        }
+        let transport = Arc::new(Offline(AtomicU64::new(0)));
+        let downloader = Downloader::with_transport(config(), 1_000_000, transport.clone());
+        let error = downloader.fetch_tail("http://url", 3).err().unwrap();
+        assert!(format!("{error:#}").contains("offline"), "{error:#}");
+        assert_eq!(1, transport.0.load(Ordering::Relaxed));
     }
 
     #[test]

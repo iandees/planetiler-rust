@@ -78,6 +78,9 @@ use crate::stats::stats::StatsRef;
 use crate::stats::timers::Finishable;
 use crate::util::build_info::BuildInfo;
 use crate::util::downloader::{ByteRange, Download, Downloader};
+use indexmap::IndexMap;
+
+use crate::util::disk_space_advice::{self, Disk, DiskSpaceAdvice};
 use crate::util::file_utils::{self, DiskBacked};
 use crate::util::format;
 use crate::util::log_util;
@@ -379,6 +382,8 @@ pub struct Planetiler {
     output: Option<TileArchiveConfig>,
     overwrite: bool,
     ran: bool,
+    /// True once every source has been read.
+    sources_read: bool,
     default_languages: Vec<String>,
     translations: Option<Arc<Translations>>,
     wikidata_provider: Arc<DeferredTranslationProvider>,
@@ -460,6 +465,7 @@ impl Planetiler {
             output: None,
             overwrite: false,
             ran: false,
+            sources_read: false,
             default_languages: DEFAULT_LANGUAGES.iter().map(|s| s.to_string()).collect(),
             translations: None,
             wikidata_provider: Arc::default(),
@@ -1486,6 +1492,16 @@ impl Planetiler {
     /// Reads all elements from all sources that have been added, generates map features according to the profile,
     /// and writes the rendered tiles to the output archive.
     pub fn run(&mut self) -> anyhow::Result<()> {
+        self.run_stages().map_err(|error| {
+            let Some(output) = &self.output else { return error };
+            match self.disk_space_advice(output).explain_failure(&error, self.sources_read) {
+                Some(advice) => error.context(advice),
+                None => error,
+            }
+        })
+    }
+
+    fn run_stages(&mut self) -> anyhow::Result<()> {
         let show_version = self.arguments.get_boolean("version", "show version then exit", false);
         let build_info = BuildInfo::get();
         tracing::info!("Planetiler build git hash: {}", build_info.githash.as_deref().unwrap_or("null"));
@@ -1758,6 +1774,7 @@ impl Planetiler {
                 }
             }
 
+            self.sources_read = true;
             feature_group.prepare()?;
             if config.reuse_feature_db {
                 feature_group.save_string_encoders(&string_encoder_path)?;
@@ -1793,6 +1810,24 @@ impl Planetiler {
         Ok(())
     }
 
+    fn disk_space_advice(&self, output: &TileArchiveConfig) -> DiskSpaceAdvice {
+        DiskSpaceAdvice {
+            sources: self
+                .input_paths
+                .iter()
+                .map(|input| disk_space_advice::Source {
+                    id: input.id.clone(),
+                    path: input.path.clone(),
+                    free_after_reading: input.free_after_reading,
+                })
+                .collect(),
+            tmp_dir: self.tmp_dir.clone(),
+            output: output.get_local_path(),
+            compress_temp: self.config.compress_temp_storage,
+            disk_of: Disk::of,
+        }
+    }
+
     fn check_disk_space(
         &self,
         profile: &Arc<dyn Profile>,
@@ -1800,8 +1835,9 @@ impl Planetiler {
         output: &TileArchiveConfig,
     ) -> anyhow::Result<()> {
         let config = &self.config;
-        let read_phase = ResourceUsage::new("read phase disk");
-        let write_phase = ResourceUsage::new("write phase disk");
+        let advice = self.disk_space_advice(output);
+        let read_phase = ResourceUsage::new("reading the sources").how_to_free_disk(advice.read_phase_hint());
+        let write_phase = ResourceUsage::new("writing the output").how_to_free_disk(advice.write_phase_hint());
         let node_map_size = OsmReader::estimate_node_location_usage_str(
             &config.node_map_type,
             &config.node_map_storage,
@@ -1846,7 +1882,7 @@ impl Planetiler {
 
     fn check_memory(&self, profile: &Arc<dyn Profile>, osm_size: u64) -> anyhow::Result<()> {
         let config = &self.config;
-        let check = ResourceUsage::new("read phase");
+        let check = ResourceUsage::new("reading the sources");
         let node_map_usages = OsmReader::estimate_node_location_usage_str(
             &config.node_map_type,
             &config.node_map_storage,
@@ -1868,7 +1904,7 @@ impl Planetiler {
         // check off-heap memory if we can get it
         if let Some(extra_memory) = process_info::get_system_free_memory_bytes() {
             if extra_memory < memory_mapped_files {
-                tracing::warn!(
+                tracing::debug!(
                     "Planetiler will use ~{} memory-mapped files for node locations and multipolygon geometries but the OS only has {} available to cache pages, this may slow the import down. To speed up, run on a machine with more memory.",
                     format::storage(memory_mapped_files, false),
                     format::storage(extra_memory, false)
@@ -2122,23 +2158,40 @@ impl Planetiler {
         Ok(())
     }
 
+    /// Fails with every missing source at once, rather than one per run.
     fn ensure_input_files_exist(&self, profile: &Arc<dyn Profile>) -> anyhow::Result<()> {
         let queued: HashSet<&Path> = self.to_download.iter().map(|d| d.path.as_path()).collect();
+        let mut missing: IndexMap<&str, Vec<String>> = IndexMap::new();
         for input_path in &self.input_paths {
             // files that are about to be downloaded don't have to exist yet
             if !profile.cares_about_source(&input_path.id) || queued.contains(input_path.path.as_path()) {
                 continue;
             }
-            if !input_path.path.exists() {
-                bail!("{} does not exist. Run with --download to fetch it", input_path.path.display());
+            let problem = if !input_path.path.exists() {
+                "does not exist"
             } else if !input_path.reads_partial && CachedRangeFile::is_partial(&input_path.path) {
-                bail!(
-                    "{} is only partially downloaded. Run with --download to finish downloading it",
-                    input_path.path.display()
-                );
+                "is only partially downloaded"
+            } else {
+                continue;
+            };
+            missing.entry(&input_path.id).or_default().push(format!("{} {problem}", input_path.path.display()));
+        }
+        let files: usize = missing.values().map(Vec::len).sum();
+        if files == 0 {
+            return Ok(());
+        }
+        let mut lines = vec![];
+        for (id, problems) in &missing {
+            // don't fill the screen with every file of a source made of many of them
+            lines.extend(problems.iter().take(3).map(|problem| format!("{id}: {problem}")));
+            if problems.len() > 3 {
+                lines.push(format!("{id}: and {} more files", problems.len() - 3));
             }
         }
-        Ok(())
+        if files == 1 {
+            bail!("{}. Run with --download to fetch it", lines[0]);
+        }
+        bail!("{files} source files are missing:\n  {}\nRun with --download to fetch them", lines.join("\n  "));
     }
 }
 
