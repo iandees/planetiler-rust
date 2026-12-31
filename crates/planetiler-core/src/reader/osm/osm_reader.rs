@@ -586,7 +586,6 @@ impl OsmReader {
         let inner = &self.inner;
         let stats = &inner.stats;
         let timer = stats.start_stage("osm_pass2");
-        let write_threads = config.feature_write_threads;
         let process_threads = config.feature_process_threads;
         let split_way_multiplier = get_split_way_multiplier(inner.max_way_id.load(Ordering::Relaxed));
         let process_untagged_nodes = inner.profile.process_untagged_osm_nodes();
@@ -706,14 +705,7 @@ impl OsmReader {
                 emitter.borrow_mut().check()
             }
         };
-        let pipeline = feature_group::process_and_write(
-            builder,
-            config.parallel_temp_io,
-            process_threads,
-            write_threads,
-            feature_group.clone(),
-            handler,
-        );
+        let pipeline = feature_group::process_and_write(builder, process_threads, feature_group.clone(), handler);
 
         let (db, mp, group, group2) =
             (inner.node_location_db.clone(), inner.clone(), feature_group.clone(), feature_group.clone());

@@ -25,8 +25,7 @@ All reviewed sites are believed sound. The table lists every remaining `unsafe` 
 |---|---|---|
 | `collection/array_long_long_map_mmap.rs` (`Send for Writer`, atomic store, read) | Concurrent writes into `MmapRaw` segments; reads from the sealed read-only map | OK: aligned (page-aligned base, bounds-checked index), sealing synchronizes writers before reads |
 | `collection/append_store_mmap.rs` `Mmap::map` | Read-only map of a private temp file after its writer is dropped | OK |
-| `collection/external_merge_sort.rs` `Mmap::map` (2 sites) | Read sorted chunk files | OK: readers are dropped before chunks are truncated or removed |
-| `collection/external_merge_sort.rs` `set_len` after parallel chunk reads | Exposes spare capacity filled by reader threads | **Added after the audit.** OK as long as every task fully initializes its disjoint range; `set_len` only runs when all tasks succeed |
+| `collection/sorted_runs.rs` `Mmap::map` | Read run files | OK: private temp files that are not modified once written |
 | `reader/natural_earth_reader.rs` `sqlite3_config(MEMSTATUS, 0)` | Turn off sqlite memory statistics once per process | **Added after the audit.** Minor risk: `sqlite3_config` must not run concurrently with other sqlite use. It runs in a `Once` before Natural Earth opens connections; if another sqlite user were active on another thread at that moment it would be a data race inside sqlite. Today sources run sequentially and the mbtiles writer opens later |
 | `reader/osm/osm_input_file.rs` `Mmap::map` | Lazy reads of the input `.osm.pbf` | OK (standard caveat: input must not be modified during the run; Java has the same with `MappedByteBuffer`) |
 | `reader/osm/pbf_decoder.rs` `from_utf8_unchecked` | String table entries | OK: every entry is UTF-8-checked in `parse_block` first (invalid ones use a lossy cached copy). Fragile ordering; a `debug_assert!` would help |

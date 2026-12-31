@@ -168,9 +168,7 @@ where
         (group.clone(), config.clone(), profile.clone(), stats.clone());
     feature_group::process_and_write(
         builder,
-        config.parallel_temp_io,
         config.feature_process_threads.max(1),
-        config.feature_write_threads.max(1),
         group.clone(),
         move |prev, sink| {
             let mut processor = ProfileProcessor::new(
@@ -659,13 +657,12 @@ pub(crate) mod test_support {
         }
     }
 
-    /// A config that runs with a few threads, writing through write threads (`parallel_temp_io = false`) when
+    /// A config that runs with a few threads, limiting concurrent temp file writers (`parallel_temp_io = false`) when
     /// `write_threads` is true.
     pub(crate) fn config(write_threads: bool) -> PlanetilerConfig {
         let mut config = PlanetilerConfig::defaults();
         config.feature_read_threads = 2;
         config.feature_process_threads = 2;
-        config.feature_write_threads = 1;
         config.parallel_temp_io = !write_threads;
         config
     }

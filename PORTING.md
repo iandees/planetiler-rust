@@ -92,7 +92,7 @@ One row per area. The notes after the table describe each area's Rust API and it
 | `reader::osm::{pbf_decoder, pbf_field_decoder, osm_element, osm_header, osm_input_file, osm_block_source, poly_file_reader}` (raw/zlib/lz4/zstd, eager or mmap lazy reads; hand-written zero-copy protobuf decoder, zlib via libdeflate) | done |
 | `expression::{expression, multi_expression, data_type, simplifiable}` (input trait `ExpressionInput`) | done |
 | `planetiler-benchmarks` `benchmark_osm_read` binary (runs `OsmReader::pass1` with a null profile like Java) | done |
-| `collection` (append stores, `LongLongMap` + impls, `LongLongMultimap`, heaps, `LongMerger`, `IntRangeSet`, `SortableFeature`, `FeatureSort`, `ExternalMergeSort`) + `LongLongMapBench` (`planetiler-benchmarks` bin `long_long_map_bench`) | done |
+| `collection` (append stores, `LongLongMap` + impls, `LongLongMultimap`, heaps, `LongMerger`, `IntRangeSet`, `SortableFeature`, `SortedRuns`) + `LongLongMapBench` (`planetiler-benchmarks` bin `long_long_map_bench`) | done |
 | `config` (`Arguments`, `PlanetilerConfig::from`, `Bounds`) | done |
 | `stats` (`Stats`, `InMemoryStats`, `PrometheusStats`, `DefaultStats`, `ProgressLoggers`, `ProcessInfo`, `Timers`, `Timer`, `ProcessTime`, `Counter`) | done (no GC/heap stats; per-thread CPU via thread registry) |
 | `worker` (`Worker`, `WorkerPipeline`, `WorkQueue`, `WeightedHandoffQueue`, `Distributor`) | done (`processAndWrite` is `collection::feature_group::process_and_write`) |
@@ -344,7 +344,7 @@ the reader wraps them as `RelationMember::new(role, arc)` / `with_path(role, arc
 let factory = feature_collector::Factory::new(config.clone(), stats.clone()); // shared, Arc<PlanetilerConfig>
 let renderer = FeatureRenderer::new(config.clone(), stats.clone());           // shared by all threads
 // per worker thread:
-let mut writer = feature_group.feature_writer()?;          // encoder + FeatureSortWriter
+let mut writer = feature_group.feature_writer()?;          // encoder + RunWriter
 let source_feature = MyFeature { .. };
 let mut collector = factory.get(&source_feature);          // FeatureCollector<'_> borrows the source
 profile.process_feature(&source_feature, &mut collector);
@@ -354,8 +354,8 @@ for feature in collector.iter() {                          // skips omitted / em
 // after a source: profile.finish(name, &factory, &mut |feature| renderer.accept(feature, &mut ...));
 writer.close()?;
 ```
-For the Java `processAndWrite` threading pattern use `feature_group::process_and_write(builder, inline_writes,
-process_threads, write_threads, Arc<FeatureGroup>, handler)` where the handler gets `(&mut WorkQueueReader<O>,
+For the Java `processAndWrite` threading pattern use `feature_group::process_and_write(builder, process_threads,
+Arc<FeatureGroup>, handler)` where the handler gets `(&mut WorkQueueReader<O>,
 &mut dyn FeatureSink)` and encodes with its own `group.new_rendered_feature_encoder()` +
 `sink.write(&mut encoder, &rendered)`. After the pipeline finishes, reclaim the group (`Arc::into_inner`) and
 call `prepare()`.
@@ -394,23 +394,27 @@ collapses at z14 leaving only its hole.)
 
 **FeatureGroup (TileArchiveWriter side).** `FeatureGroup::new_in_memory(tile_order, profile: Arc<dyn Profile>,
 config: Arc<PlanetilerConfig>, stats)` / `new_disk_backed(tile_order, dir, profile, config, stats, reuse)`. Sort key
-layout and msgpack value encoding are byte-compatible with Java. Reading:
+layout and value encoding (upstream #1765) are byte-compatible with Java. Reading:
 ```rust
-group.prepare()?;                                  // &mut, sorts once
-let mut tiles = group.parallel_iterator(threads)?; // or group.iter()? / iter_prepared()
+group.prepare()?;                                  // &mut, after all writers are dropped
+let tiles = group.tiles_in_range(start, end)?;     // or group.iter()? / for_each_tile_range on many threads
 let mut last: Option<TileFeatures> = None;
-for tile in &mut tiles {
+for tile in tiles {
     if tile.produces_same_output_as(last.as_ref()) { /* reuse previous encoded bytes */ }
     let vector_tile = tile.get_vector_tile_with_stats(layer_stats.as_ref()); // runs profile post-processing
     let bytes = vector_tile.encode();
     last = Some(tile);
 }
-tiles.join()?;
 ```
 `TileFeatures` is `Send + 'static` (holds an `Arc` of shared state), so it can be handed to encoder threads.
 
-Upstream #1755 (store a repeated value once) is not ported: it changes `StagedFeatures` from upstream #1754, and this
-port writes features straight to `ExternalMergeSort` chunk files without that staging buffer.
+**Sorted runs (upstream #1754, #1755).** There is no sort stage: each writing thread stages features, sorts them and
+stores a run (`collection::sorted_runs`), and every archive encoder thread merges the part of each run that holds its
+tile range. Differences from Java: keys and lengths are little-endian, `--compress_temp` uses lz4 per span, run files
+are mapped as soon as they are written, a repeated value is detected by comparing bytes with the previous one (Java
+compares array identity), and writers are closed by ownership instead of `openForReading()` closing stragglers.
+`--write_threads`, `--mmap_temp` and `--sort_max_readers` only log a deprecation warning. `--feature_read_threads`
+stays because this port also uses it to decode simple sources.
 
 ### Simple readers (shapefile, geopackage, natural earth, geojson, parquet) notes
 
@@ -430,8 +434,8 @@ port writes features straight to `ExternalMergeSort` chunk files without that st
   records that passed the filter during `feature_count` (up to 512 MB) so the `.shp` is inflated once.
 - **Profile wiring** (`reader::source_feature_processor`): `process_files(name, paths, reader_factory, &writer,
   &config, &profile, stats)` is Java's static `SourceFeatureProcessor.processFiles`: `read` threads ->
-  `process_queue` -> `feature_group::process_and_write` (inline when `config.parallel_temp_io`, else via write
-  threads). Each process thread owns a `ProfileProcessor` (`feature_collector::Factory`, `RenderedFeatureEncoder`,
+  `process_queue` -> `feature_group::process_and_write` (each process thread writes its own
+  runs). Each process thread owns a `ProfileProcessor` (`feature_collector::Factory`, `RenderedFeatureEncoder`,
   shared `Arc<FeatureRenderer>`), skips features whose lat/lon envelope misses `config.bounds`, runs
   `profile.process_feature` (panics are caught and logged like Java's `catch (Exception e)`; write errors fail the
   pipeline) and renders into the sink. Loggers: `read` (rate/percent), `write` (`num_features_written`), file size
@@ -659,12 +663,11 @@ tile_archive_writer::write_output(
 archive.close()?;                                          // caller closes (Java try-with-resources)
 ```
 `write_output` calls `initialize()`, writes all tiles, then `finish(metadata.with_layer_stats(..))`. Threads are
-scoped (`archive_read-1`/`archive_merge-1`, `archive_encode-N`, `archive_write-N`, `archive_stats-1`, plus `read-N`
-from `FeatureGroup::parallel_iterator` when `feature_read_threads > 1`) and registered for per-thread CPU logging; queue
-and counter names match Java (`archive_reader_queue`, `archive_writer_queue`, `archive_layerstats_queue`,
-`archive_tiles_written{zoom}`, `archive_memoized_tiles`, `archive_features_processed`). Each batch's result goes from
-the encoder to the writer through a one-shot channel (Java's `CompletableFuture`), so writers consume batches in
-order. Any failure aborts every queue; `UNKNOWN` compression returns an error up front. MVT encoding uses
+scoped (`archive_dispatch-1`, `archive_encode-N`, `archive_write-N`, `archive_stats-1`) and registered for per-thread CPU logging; queue
+and counter names match Java (`archive_tile_range_queue`, `archive_writer_queue`, `archive_layerstats_queue`,
+`archive_tiles_written{zoom}`, `archive_memoized_tiles`, `archive_features_processed`). Each tile range's result goes from
+the encoder to the writer through a one-shot channel (Java's `CompletableFuture`), so writers consume ranges in
+order. The bytes of the ranges in flight are bounded (Java `InFlightByteThrottler`). Any failure aborts every queue; `UNKNOWN` compression returns an error up front. MVT encoding uses
 `VectorTile::encode_with_layer_stats` (same stats as `tile_size_stats::compute_tile_stats` without building prost
 structs), `--tile-format=mlt` uses `VectorTile::encode_mlt_with_layer_stats` (see "MLT output notes"), and tiles are
 compressed with `util::gzip::gzip` (thread-local libdeflate, level 6, like upstream since #1779). `TileWeights` implements `TileWeightSource`.
@@ -882,7 +885,7 @@ p.run()?;
 - Stage tasks are `FnOnce(&mut StageContext) -> Result<()>`; `StageContext { name, feature_group: &Arc<FeatureGroup>,
   profile, config: &Arc<PlanetilerConfig>, stats, metadata: &mut TileArchiveMetadata, tmp_dir }`. Stage errors are
   wrapped with `Error occurred during stage <id>`. After the stages the group is reclaimed with `Arc::into_inner`,
-  prepared, and (with `--reuse_featuredb`) its string encoders/chunk manifest are saved under `feature.db/`.
+  prepared, and (with `--reuse_featuredb`) its string encoders/run manifest are saved under `feature.db/`.
 - `run()` mirrors Java: version/help, `--tests=<yml>` (`java_profile_validator::validate`; returns an error when a
   case fails instead of exiting 1), output exists/`--force`/`--append` checks, multi-writer index files, cleanup of
   tmp files, downloads (started in the background), `download_osm_tile_weights`, input
