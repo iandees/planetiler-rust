@@ -116,6 +116,12 @@ pub fn create_planetiler(map: &ConfiguredMap) -> anyhow::Result<Planetiler> {
 /// Main entrypoint (Java `ConfiguredMapMain.main`).
 pub fn main<S: AsRef<str>>(args: &[S]) -> anyhow::Result<()> {
     let arguments = Arguments::from_env_or_args(args);
+    // options are listed once the schema is known, since it adds its own
+    if arguments.help_requested() && arguments.get_arg("schema").is_none() {
+        println!("Usage: custom --schema=<schema.yml> [options]\n       <schema.yml> [options]\n");
+        println!("Run `planetiler <schema.yml> --help` to list the options of a schema.");
+        return Ok(());
+    }
     let map = configure(&arguments)?;
     create_planetiler(&map)?.run()
 }

@@ -157,6 +157,10 @@ fn run_main(
         default_threads,
     )?;
 
+    if arguments.help_requested() {
+        print!("Usage: top-osm-tiles [options]\n\n{}", arguments.options_help());
+        return Ok(());
+    }
     arguments.fail_on_unknown_options()?;
 
     let to_download = (0..days.max(0) as u64).map(|i| today - chrono::Days::new(i)).collect();

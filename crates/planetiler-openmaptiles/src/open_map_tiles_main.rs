@@ -97,6 +97,9 @@ pub fn configure(arguments: &Arguments) -> anyhow::Result<Planetiler> {
 /// `OpenMapTilesMain.run`.
 pub fn run(arguments: &Arguments) -> anyhow::Result<()> {
     configure(arguments)?.run()?;
+    if arguments.help_requested() {
+        return Ok(());
+    }
     tracing::info!("{ACKNOWLEDGMENTS}");
     Ok(())
 }

@@ -144,6 +144,12 @@ pub fn main<S: AsRef<str>>(args: &[S]) -> anyhow::Result<bool> {
         _ => (None, args),
     };
     let arguments = Arguments::from_env_or_args(rest);
+    if arguments.help_requested() {
+        println!("Usage: verify <schema.yml> [options]\n");
+        base_schema_validator::watch_arg(&arguments);
+        print!("{}", arguments.options_help());
+        return Ok(true);
+    }
     let mut validator = SchemaValidator::new(&arguments, schema_file, std::io::stdout())?;
     arguments.fail_on_unknown_options()?;
     validator.run_or_watch()

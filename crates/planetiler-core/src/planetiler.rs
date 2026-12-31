@@ -1507,10 +1507,7 @@ impl Planetiler {
         }
         self.ran = true;
 
-        let help = self.arguments.get_boolean("help|-h", "show arguments then exit", false);
-        if help {
-            return Ok(());
-        }
+        let help = self.arguments.help_requested();
         let layer_stats_path = self.arguments.file(
             "layer_stats",
             "layer stats output path",
@@ -1523,6 +1520,10 @@ impl Planetiler {
         // These get read while writing the output, so read them now for the check below.
         tile_archives::read_options(&output, &self.config)?;
         TileArchiveMetadata::from_profile(&*profile, &self.config);
+        if help {
+            print!("{}", self.arguments.options_help());
+            return Ok(());
+        }
         // before anything gets deleted or downloaded
         self.arguments.fail_on_unknown_options()?;
 

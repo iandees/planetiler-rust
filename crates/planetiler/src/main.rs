@@ -23,6 +23,7 @@ use std::process::ExitCode;
 
 use anyhow::bail;
 use planetiler_core::config::arguments::Arguments;
+use planetiler_core::util::edit_distance;
 
 type EntryPoint = fn(&[String]) -> anyhow::Result<ExitCode>;
 
@@ -64,6 +65,10 @@ fn example_toilets(args: &[String]) -> anyhow::Result<ExitCode> {
 }
 
 fn example_toilets_lowlevel(args: &[String]) -> anyhow::Result<ExitCode> {
+    if Arguments::from_args(args).help_requested() {
+        println!("example-toilets-lowlevel takes no options; set them with PLANETILER_ environment variables.");
+        return Ok(ExitCode::SUCCESS);
+    }
     ok(planetiler_examples::toilets_overlay_low_level_api::main(args))
 }
 
@@ -76,6 +81,9 @@ fn example_qa(args: &[String]) -> anyhow::Result<ExitCode> {
 }
 
 fn benchmark_mapping(args: &[String]) -> anyhow::Result<ExitCode> {
+    if help_for_path(args, "benchmark-mapping --osm-path=<file> [--iterations=<n>]") {
+        return Ok(ExitCode::SUCCESS);
+    }
     ok(benchmark_mapping::main(args))
 }
 
@@ -90,13 +98,27 @@ fn first_path(args: &[String], usage: &str) -> anyhow::Result<std::path::PathBuf
     }
 }
 
+fn help_for_path(args: &[String], usage: &str) -> bool {
+    let help = Arguments::from_args(args).help_requested();
+    if help {
+        println!("Usage: {usage}");
+    }
+    help
+}
+
 fn verify_mbtiles(args: &[String]) -> anyhow::Result<ExitCode> {
+    if help_for_path(args, "verify-mbtiles path/to/output.mbtiles") {
+        return Ok(ExitCode::SUCCESS);
+    }
     let path = first_path(args, "verify-mbtiles path/to/output.mbtiles")?;
     let errors = planetiler_core::mbtiles::verify::Verify::main(&path)?;
     Ok(if errors > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS })
 }
 
 fn verify_monaco(args: &[String]) -> anyhow::Result<ExitCode> {
+    if help_for_path(args, "verify-monaco path/to/output.mbtiles") {
+        return Ok(ExitCode::SUCCESS);
+    }
     let path = first_path(args, "verify-monaco path/to/output.mbtiles")?;
     ok(planetiler_openmaptiles::util::verify_monaco::main(&path))
 }
@@ -112,6 +134,11 @@ fn top_osm_tiles(args: &[String]) -> anyhow::Result<ExitCode> {
 fn compare(args: &[String]) -> anyhow::Result<ExitCode> {
     let code = planetiler_core::util::compare_archives::main(args)?;
     Ok(ExitCode::from(code as u8))
+}
+
+fn version(_args: &[String]) -> anyhow::Result<ExitCode> {
+    println!("{}\n{} {}", version_line(), std::env::consts::OS, std::env::consts::ARCH);
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Task names, mirroring Java's `ENTRY_POINTS`.
@@ -139,27 +166,103 @@ const ENTRY_POINTS: &[(&str, EntryPoint)] = &[
     ("stats", stats),
     ("top-osm-tiles", top_osm_tiles),
     ("compare", compare),
+    ("version", version),
 ];
 
 const DEFAULT_TASK: EntryPoint = openmaptiles;
 
-/// Picks the task for `args` (Java `Main.main` dispatch) and returns it with the remaining arguments.
-fn dispatch(mut args: Vec<String>) -> Result<(EntryPoint, Vec<String>), String> {
+/// Tasks that build a map, where naming one without any options shows its help.
+const PROFILES: &[&str] = &[
+    "generate-openmaptiles",
+    "openmaptiles",
+    "generate-custom",
+    "custom",
+    "generate-shortbread",
+    "shortbread",
+    "example-bikeroutes",
+    "example-toilets",
+    "example-overture",
+    "overture",
+    "example-qa",
+    "osm-qa",
+];
+
+/// What `planetiler --help` prints.
+const OVERVIEW: &str = "\
+Build a map of Monaco:
+  planetiler --area=monaco --download --output=monaco.pmtiles
+
+Usage: planetiler [profile or command] [options]
+
+Profiles:
+  openmaptiles   OpenMapTiles schema (default)
+  shortbread     Shortbread schema
+  <schema.yml>   your own schema in YAML
+
+Common options:
+      --area=<name>             region to build: monaco, massachusetts, germany, planet, ...
+      --osm-path=<file>         use a local .osm.pbf instead
+      --bounds=<w,s,e,n|planet> only build tiles inside these bounds
+  -o, --output=<file>           .pmtiles or .mbtiles
+  -f, --force                   overwrite the output
+
+Other commands:
+  compare <a> <b>        compare two tile archives
+  stats --input=<a>      tile size statistics for an archive
+  verify <schema.yml>    run a YAML schema's tests
+  version                show the version
+
+Options for a profile or command:  planetiler <profile or command> --help
+Docs, questions and issues:        https://github.com/iandees/planetiler-rust
+";
+
+/// Picks the task for `args` (Java `Main.main` dispatch) and returns it with the remaining arguments, or `None` to show
+/// the overview. `configured` says whether options are set in the environment, which makes a run without arguments
+/// meaningful (like a docker container configured with environment variables).
+fn dispatch(mut args: Vec<String>, configured: bool) -> Result<Option<(EntryPoint, Vec<String>)>, String> {
+    // `planetiler help <task>` is the same as `planetiler <task> --help`
+    if args.len() == 2 && args[0] == "help" {
+        args = vec![args.remove(1), "--help".to_string()];
+    }
+    let overview = match args.as_slice() {
+        [] => !configured,
+        [only] => matches!(only.as_str(), "--help" | "-help" | "-h" | "help"),
+        _ => false,
+    };
+    if overview {
+        return Ok(None);
+    }
     let mut task = DEFAULT_TASK;
     if let Some(first) = args.first() {
         let maybe_task = first.trim().to_lowercase();
+        let alone = args.len() == 1 && !configured;
         if maybe_task.ends_with(".yml") || maybe_task.ends_with(".yaml") {
             task = custom;
             args[0] = format!("--schema={}", args[0]);
-        } else if let Some((_, entry)) = ENTRY_POINTS.iter().find(|(name, _)| *name == maybe_task) {
+            if alone {
+                args.push("--help".to_string());
+            }
+        } else if let Some((name, entry)) = ENTRY_POINTS.iter().find(|(name, _)| *name == maybe_task) {
             args.remove(0);
             task = *entry;
-        } else if !maybe_task.contains('=') && !maybe_task.starts_with('-') {
-            let names: Vec<&str> = ENTRY_POINTS.iter().map(|(n, _)| *n).collect();
-            return Err(format!("Unrecognized task: {maybe_task}\npossibilities: {names:?}"));
+            if alone && PROFILES.contains(name) {
+                args.push("--help".to_string());
+            }
+        } else if !maybe_task.contains('=') && !maybe_task.starts_with('-') && !maybe_task.is_empty() {
+            let closest = edit_distance::closest(&maybe_task, ENTRY_POINTS.iter().map(|(n, _)| *n))
+                .map_or(String::new(), |c| format!(" (did you mean {c}?)"));
+            return Err(format!("unknown profile or command: {maybe_task}{closest}, see planetiler --help"));
         }
     }
-    Ok((task, args))
+    Ok(Some((task, args)))
+}
+
+/// Returns true if options are set in `PLANETILER_` environment variables.
+fn configured_in_environment() -> bool {
+    // these get set to build planetiler, not to configure a run
+    const BUILD: &[&str] = &["PLANETILER_VERSION", "PLANETILER_GITHASH", "PLANETILER_BUILD_TIMESTAMP"];
+    std::env::vars_os()
+        .any(|(key, _)| key.to_str().is_some_and(|key| key.starts_with("PLANETILER_") && !BUILD.contains(&key)))
 }
 
 /// One-line description of this build, printed by `--version`.
@@ -191,8 +294,12 @@ fn main() -> ExitCode {
         .fmt_fields(planetiler_core::util::log_util::fields())
         .init();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (task, args) = match dispatch(args) {
-        Ok(result) => result,
+    let (task, args) = match dispatch(args, configured_in_environment()) {
+        Ok(Some(result)) => result,
+        Ok(None) => {
+            print!("{}\n\n{OVERVIEW}", version_line());
+            return ExitCode::SUCCESS;
+        }
         Err(message) => {
             eprintln!("{message}");
             return ExitCode::FAILURE;
@@ -227,31 +334,62 @@ mod tests {
         assert_eq!(Some("x.mbtiles".to_string()), output(&["--mbtiles=x.mbtiles"]));
     }
 
+    fn run(a: &[&str]) -> (EntryPoint, Vec<String>) {
+        dispatch(args(a), false).unwrap().unwrap()
+    }
+
     #[test]
     fn dispatch_default_task() {
-        let (task, rest) = dispatch(args(&["--area=monaco"])).unwrap();
+        let (task, rest) = run(&["--area=monaco"]);
         assert_eq!(task as usize, openmaptiles as EntryPoint as usize);
         assert_eq!(args(&["--area=monaco"]), rest);
     }
 
     #[test]
     fn dispatch_named_task() {
-        let (task, rest) = dispatch(args(&["Example-Toilets", "--osm-path=x"])).unwrap();
+        let (task, rest) = run(&["Example-Toilets", "--osm-path=x"]);
         assert_eq!(task as usize, example_toilets as EntryPoint as usize);
         assert_eq!(args(&["--osm-path=x"]), rest);
     }
 
     #[test]
     fn dispatch_yaml() {
-        let (task, rest) = dispatch(args(&["schema.yml", "--x=y"])).unwrap();
+        let (task, rest) = run(&["schema.yml", "--x=y"]);
         assert_eq!(task as usize, custom as EntryPoint as usize);
         assert_eq!(args(&["--schema=schema.yml", "--x=y"]), rest);
     }
 
     #[test]
+    fn dispatch_overview() {
+        for a in [&[][..], &["--help"], &["-h"], &["help"]] {
+            assert!(dispatch(args(a), false).unwrap().is_none(), "{a:?}");
+        }
+        // options set in the environment make a bare run meaningful
+        assert!(dispatch(args(&[]), true).unwrap().is_some());
+    }
+
+    #[test]
+    fn dispatch_help_for_a_task() {
+        let help_args = args(&["--help"]);
+        assert_eq!(help_args, run(&["help", "compare"]).1);
+        assert_eq!(help_args, run(&["openmaptiles"]).1);
+        assert_eq!(args(&["--schema=a.yml", "--help"]), run(&["a.yml"]).1);
+        assert_eq!(args(&[]), run(&["version"]).1);
+        assert_eq!(args(&[]), dispatch(args(&["openmaptiles"]), true).unwrap().unwrap().1);
+    }
+
+    #[test]
     fn dispatch_unknown() {
-        assert!(dispatch(args(&["nope"])).unwrap_err().contains("Unrecognized task: nope"));
+        let error = dispatch(args(&["shortbred"]), false).unwrap_err();
+        assert_eq!("unknown profile or command: shortbred (did you mean shortbread?), see planetiler --help", error);
         // key=value args are passed through to the default task
-        assert!(dispatch(args(&["area=monaco"])).is_ok());
+        assert!(run(&["area=monaco"]).1.len() == 1);
+    }
+
+    #[test]
+    fn profiles_are_tasks() {
+        for profile in PROFILES {
+            assert!(ENTRY_POINTS.iter().any(|(name, _)| name == profile), "{profile}");
+        }
     }
 }

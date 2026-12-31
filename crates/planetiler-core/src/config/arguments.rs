@@ -59,6 +59,21 @@ impl UserInput {
 /// Booleans set to something that is neither true nor false, shared by every view of the same arguments.
 type BadValues = Arc<Mutex<BTreeSet<String>>>;
 
+/// An option something has read, as shown by `--help` and `--verbose`.
+#[derive(Clone, Debug)]
+pub struct OptionInfo {
+    /// Name with dashes, like `max-point-buffer`.
+    pub name: String,
+    /// One-letter form, like `f` for `-f`.
+    pub short: Option<String>,
+    pub description: String,
+    /// The value it was read with (the default unless set).
+    pub value: String,
+}
+
+/// The options read so far, in the order they were first read.
+type Options = Arc<Mutex<IndexMap<String, OptionInfo>>>;
+
 /// Source of configuration options. Cheap to clone.
 #[derive(Clone)]
 pub struct Arguments {
@@ -67,6 +82,9 @@ pub struct Arguments {
     /// The command line and config file behind this instance, checked by [`Arguments::fail_on_unknown_options`].
     inputs: Vec<Arc<UserInput>>,
     bad_values: BadValues,
+    options: Options,
+    /// Prepended to names in `options` for views made by [`Arguments::with_prefix`].
+    name_prefix: String,
     silent: Arc<AtomicBool>,
     log_once: Option<Arc<Mutex<HashMap<String, usize>>>>,
 }
@@ -106,6 +124,8 @@ impl Arguments {
             keys,
             inputs: vec![],
             bad_values: BadValues::default(),
+            options: Options::default(),
+            name_prefix: String::new(),
             silent: Arc::new(AtomicBool::new(false)),
             log_once: None,
         }
@@ -113,7 +133,13 @@ impl Arguments {
 
     /// Returns a view of `self` with a different `provider` and `keys`, that still tracks which options get read.
     fn derive(&self, provider: Provider, keys: Keys) -> Arguments {
-        Arguments { inputs: self.inputs.clone(), bad_values: self.bad_values.clone(), ..Arguments::new(provider, keys) }
+        Arguments {
+            inputs: self.inputs.clone(),
+            bad_values: self.bad_values.clone(),
+            options: self.options.clone(),
+            name_prefix: self.name_prefix.clone(),
+            ..Arguments::new(provider, keys)
+        }
     }
 
     /// Values from a command line or config file, where each one has to be read by something.
@@ -297,6 +323,7 @@ impl Arguments {
         let us = self.clone();
         let other_for_keys = other.clone();
         let other_inputs = other.inputs.clone();
+        let (other_options, other_prefix) = (other.options.clone(), other.name_prefix.clone());
         let our_keys = self.keys.clone();
         let mut result = self.derive(
             Arc::new(move |key, read| us.lookup(key, read).or_else(|| other.lookup(key, read))),
@@ -305,6 +332,11 @@ impl Arguments {
                 (other_for_keys.keys)().into_iter().chain(our_keys()).filter(|k| seen.insert(k.clone())).collect()
             }),
         );
+        // fixed values with a fallback to the user's arguments: record what gets read with the user's
+        if self.inputs.is_empty() && !other_inputs.is_empty() {
+            result.options = other_options;
+            result.name_prefix = other_prefix;
+        }
         result.inputs.extend(other_inputs);
         if self.silenced() {
             result.silence();
@@ -396,7 +428,60 @@ impl Arguments {
         Ok(result)
     }
 
+    fn record_option(&self, key: &str, description: &str, result: &dyn fmt::Display) {
+        let mut names = key.split('|').map(str::trim);
+        let name = format!("{}{}", self.name_prefix, names.next().unwrap_or(key).replace('_', "-"));
+        let short = names.find_map(|n| n.strip_prefix('-').map(str::to_string));
+        let mut options = self.options.lock();
+        let option = options.entry(name.clone()).or_insert_with(|| OptionInfo {
+            name,
+            short: None,
+            description: description.to_string(),
+            value: result.to_string(),
+        });
+        option.short = option.short.take().or(short);
+    }
+
+    /// Returns the options read so far.
+    pub fn options_read(&self) -> Vec<OptionInfo> {
+        self.options.lock().values().cloned().collect()
+    }
+
+    /// Returns true if `--help` or `-h` is set.
+    pub fn help_requested(&self) -> bool {
+        self.get_boolean("help|-h", "show this help then exit", false)
+    }
+
+    /// Returns the options read so far as the text `--help` prints.
+    pub fn options_help(&self) -> String {
+        let rows: Vec<(String, String)> = self
+            .options_read()
+            .into_iter()
+            .filter(|option| option.name != "help")
+            .map(|option| {
+                let short = option.short.map_or("    ".to_string(), |s| format!("-{s}, "));
+                let value = match option.value.as_str() {
+                    "null" | "" => String::new(),
+                    value => format!("={value}"),
+                };
+                (format!("{short}--{}{value}", option.name), option.description)
+            })
+            .collect();
+        // long values (like lists of languages) get their description on the next line instead of widening every row
+        let width = rows.iter().map(|(flag, _)| flag.len()).filter(|len| *len <= 40).max().unwrap_or(0);
+        let mut result = String::from("Options (with their current values):\n");
+        for (flag, description) in rows {
+            if flag.len() <= width {
+                result.push_str(&format!("  {flag:width$}  {description}\n"));
+            } else {
+                result.push_str(&format!("  {flag}\n  {:width$}  {description}\n", ""));
+            }
+        }
+        result
+    }
+
     fn log_arg_value(&self, key: &str, description: &str, result: &dyn fmt::Display) {
+        self.record_option(key, description, result);
         if let Some(logged) = &self.log_once {
             let mut logged = logged.lock();
             let count = logged.entry(key.to_string()).or_insert(0);
@@ -643,6 +728,8 @@ impl Arguments {
             keys: self.keys.clone(),
             inputs: self.inputs.clone(),
             bad_values: self.bad_values.clone(),
+            options: self.options.clone(),
+            name_prefix: self.name_prefix.clone(),
             silent: Arc::new(AtomicBool::new(self.silenced())),
             log_once: Some(Arc::new(Mutex::new(HashMap::new()))),
         }
@@ -656,7 +743,9 @@ impl Arguments {
     /// Returns a new arguments instance that translates requests for `"key"` to `"prefix_key"`.
     pub fn with_prefix(&self, prefix: &str) -> Arguments {
         let prefixed = Self::from_prefixed(self.provider.clone(), self.keys.clone(), prefix, "_", false);
-        self.derive(prefixed.provider, prefixed.keys)
+        let mut result = self.derive(prefixed.provider, prefixed.keys);
+        result.name_prefix = format!("{}{}-", self.name_prefix, prefix.replace('_', "-"));
+        result
     }
 
     /// Returns a view of this instance that only supports requests for `allowed_keys`.
@@ -1230,6 +1319,19 @@ mod tests {
         args.to_map();
         args.with_default("output|old_output", "a.pmtiles");
         assert_eq!(vec!["unknown option --old-output"], args.unknown_options());
+    }
+
+    #[test]
+    fn options_read_are_listed_for_help() {
+        let args = Arguments::from_args(&["--maxzoom=10", "--mbtiles-compact=false", "--force"]);
+        args.get_integer("maxzoom", "max zoom", 14).unwrap();
+        args.get_boolean("force|-f", "overwrite", false);
+        Arguments::of_pairs([("x", "1")]).or_else(args.with_prefix("mbtiles")).get_boolean("compact", "dedupe", true);
+        assert_eq!(
+            "Options (with their current values):\n      --maxzoom=10             max zoom\n  \
+             -f, --force=true             overwrite\n      --mbtiles-compact=false  dedupe\n",
+            args.options_help()
+        );
     }
 
     #[test]

@@ -52,6 +52,14 @@ pub fn main<S: AsRef<str>>(args: &[S]) -> anyhow::Result<()> {
     let config = PlanetilerConfig::from(&arguments)?;
     let stats = crate::stats::stats::in_memory();
     let download = arguments.get_boolean("download_osm_tile_weights|download", "download OSM tile weights file", false);
+    if arguments.help_requested() {
+        print!(
+            "Usage: stats --input=<archive> [--output=<file.tsv.gz>]\n\n  --input   archive to read\n  --output  \
+             where to write tile size statistics (default: next to the input)\n\n{}",
+            arguments.options_help()
+        );
+        return Ok(());
+    }
     let input_string = arguments.get_required_string("input", "input file")?;
     let input = TileArchiveConfig::from(&input_string)?;
     let output = match input.get_local_path() {
