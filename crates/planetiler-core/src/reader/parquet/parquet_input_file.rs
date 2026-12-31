@@ -683,6 +683,44 @@ mod tests {
         assert_eq!(3, inside.count());
     }
 
+    /// The codecs upstream supports (#1774), and brotli.
+    #[test]
+    fn reads_every_compression_codec() {
+        use arrow::array::{ArrayRef, BinaryArray, StringArray};
+        use parquet::basic::Compression;
+        use parquet::file::properties::WriterProperties;
+
+        // a little-endian WKB point at (1, 2)
+        let point = [&[1, 1, 0, 0, 0], &1f64.to_le_bytes()[..], &2f64.to_le_bytes()].concat();
+        let columns: [(&str, ArrayRef); 2] = [
+            ("id", Arc::new(StringArray::from(vec!["a"; 100]))),
+            ("geometry", Arc::new(BinaryArray::from(vec![point.as_slice(); 100]))),
+        ];
+        let batch = arrow::record_batch::RecordBatch::try_from_iter(columns).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for codec in [
+            Compression::UNCOMPRESSED,
+            Compression::SNAPPY,
+            Compression::GZIP(Default::default()),
+            Compression::BROTLI(Default::default()),
+            Compression::ZSTD(Default::default()),
+            Compression::LZ4,
+            Compression::LZ4_RAW,
+        ] {
+            let path = dir.path().join("test.parquet");
+            let properties = WriterProperties::builder().set_compression(codec).build();
+            let mut writer =
+                parquet::arrow::ArrowWriter::try_new(File::create(&path).unwrap(), batch.schema(), Some(properties))
+                    .unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+
+            let file = ParquetInputFile::new("parquet", "layer", &path).unwrap();
+            assert_eq!(HashSet::from(["a".to_string()]), ids(&file), "{codec:?}");
+            assert_eq!(100, file.count(), "{codec:?}");
+        }
+    }
+
     #[test]
     fn invalid_parquet_file_error() {
         let dir = std::env::temp_dir().join(format!("pq-invalid-{}", std::process::id()));
