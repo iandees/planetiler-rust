@@ -18,9 +18,11 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod benchmark_mapping;
 
+use std::path::Path;
 use std::process::ExitCode;
 
 use anyhow::bail;
+use planetiler_core::config::arguments::Arguments;
 
 type EntryPoint = fn(&[String]) -> anyhow::Result<ExitCode>;
 
@@ -29,7 +31,13 @@ fn ok(result: anyhow::Result<()>) -> anyhow::Result<ExitCode> {
 }
 
 fn openmaptiles(args: &[String]) -> anyhow::Result<ExitCode> {
-    ok(planetiler_openmaptiles::open_map_tiles_main::main(args))
+    ok(openmaptiles_arguments(args).and_then(|arguments| planetiler_openmaptiles::open_map_tiles_main::run(&arguments)))
+}
+
+/// The arguments of the OpenMapTiles task, which writes PMTiles unless an output is set.
+fn openmaptiles_arguments(args: &[String]) -> anyhow::Result<Arguments> {
+    Ok(Arguments::from_args_or_config_file(args)?
+        .with_default("output|mbtiles", Path::new("data").join("output.pmtiles").display()))
 }
 
 fn custom(args: &[String]) -> anyhow::Result<ExitCode> {
@@ -210,6 +218,13 @@ mod tests {
     #[test]
     fn test_version_line() {
         assert!(version_line().starts_with(&format!("planetiler {}", env!("CARGO_PKG_VERSION"))));
+    }
+
+    #[test]
+    fn openmaptiles_writes_pmtiles_by_default() {
+        let output = |a: &[&str]| openmaptiles_arguments(&args(a)).unwrap().get_arg("output|mbtiles");
+        assert_eq!(Some(Path::new("data").join("output.pmtiles").display().to_string()), output(&[]));
+        assert_eq!(Some("x.mbtiles".to_string()), output(&["--mbtiles=x.mbtiles"]));
     }
 
     #[test]
