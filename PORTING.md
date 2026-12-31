@@ -601,7 +601,7 @@ reader.close();                            // drops node locations / relation in
   --profile=null|emit` and `java -cp planetiler-dist-*-with-deps.jar bench/java/BenchmarkOsmReader.java
   --osm_path=... --profile=null|emit` (same profiles, same storage defaults, print `RESULT pass1/pass2` wall/CPU).
 
-Node maps (`collection::long_long_map`; upstream #1763, #1765, #1767):
+Node maps (`collection::long_long_map`; upstream #1763, #1765, #1766, #1767):
 
 - `compact` (default, `compact_long_long_map`, `compact_block`, `page_store`) replaces `sparsearray` and `sortedtable`,
   which now map to it with a warning. The on-disk/in-memory block format is Java's.
@@ -610,6 +610,8 @@ Node maps (`collection::long_long_map`; upstream #1763, #1765, #1767):
 - Java's `newReader()` is `get_cached(key, &mut ReadCache)`, so a cache doesn't borrow its map: `NodeLocations` keeps
   one behind an uncontended lock and falls back to the uncached `get` if another thread holds it. Each cache has up to
   4096 decoded blocks (2 MB); Java's extra cap of 1/256 of the heap has no Rust equivalent.
+- The memory-mapped `array` map keeps writing through shared mappings of a sparse file, so #1766's windowed positional
+  writes were not ported. Its `MADV_WILLNEED` prefetch of way nodes in pass 2 was.
 - #1767 (`TileSlices`) needed no change: `render::tiled_geometry` already slices into vectors indexed by tile x/y.
   #1757 (FFM) is JVM-only.
 

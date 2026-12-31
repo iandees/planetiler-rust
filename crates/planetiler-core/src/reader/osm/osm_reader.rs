@@ -47,7 +47,7 @@ use crate::geo::geo_utils;
 use crate::geo::geometry_exception::{GeometryException, GeometryResult};
 use crate::geo::with_geometry::{GeometryCache, WithGeometry, cached};
 use crate::profile::Profile;
-use crate::reader::osm::osm_block_source::OsmBlockSource;
+use crate::reader::osm::osm_block_source::{BlockElements, OsmBlockSource};
 pub use crate::reader::osm::osm_element::{Node, OsmElement, OsmElementType, Relation, Way};
 pub use crate::reader::osm::osm_multipolygon::NodeLocationProvider;
 use crate::reader::osm::osm_multipolygon::{self};
@@ -684,8 +684,13 @@ impl OsmReader {
                     }
                     rels.inc();
                 });
+                let prefetch_nodes = inner.node_location_db.prefetches();
                 for block in prev {
-                    for element in block.into_elements()? {
+                    let mut elements = block.into_elements()?;
+                    if prefetch_nodes {
+                        elements = inner.prefetch_way_nodes(elements);
+                    }
+                    for element in elements {
                         match element {
                             OsmElement::Node(node) => {
                                 phaser.arrive(Phase::Nodes)?;
@@ -939,6 +944,25 @@ impl Inner {
             self.pass1_blocks.inc();
         }
         worker.finish()
+    }
+
+    /// Decodes `elements` and hints the node map about the nodes of every tagged way in them before the worker
+    /// processes them, so a map that doesn't fit in the page cache reads them in parallel in the background instead of
+    /// one page fault at a time.
+    fn prefetch_way_nodes(&self, elements: BlockElements) -> BlockElements {
+        let elements: Vec<OsmElement> = elements.collect();
+        let nodes: Vec<i64> = elements
+            .iter()
+            .filter_map(|element| match element {
+                OsmElement::Way(way) if !way.tags.is_empty() => Some(&way.nodes),
+                _ => None,
+            })
+            .flat_map(|nodes| nodes.iter().copied())
+            .collect();
+        if !nodes.is_empty() {
+            self.node_location_db.will_need(&nodes);
+        }
+        BlockElements::Elements(elements.into_iter())
     }
 
     fn render(

@@ -234,8 +234,11 @@ impl PlanetilerConfig {
             &format!("storage for node location map, one of {STORAGE_IDS}"),
             &default_temp_storage,
         );
-        let node_map_madvise =
-            arguments.get_boolean("nodemap_madvise", "use linux madvise(random) for node locations", default_madvise);
+        let node_map_madvise = arguments.get_boolean(
+            "nodemap_madvise",
+            "use madvise for node locations: random access, and prefetch for the array map (mmap storage only)",
+            default_madvise,
+        );
         let multipolygon_geometry_storage = arguments.get_string(
             "multipolygon_geometry_storage",
             &format!("storage for multipolygon geometries, one of {STORAGE_IDS}"),

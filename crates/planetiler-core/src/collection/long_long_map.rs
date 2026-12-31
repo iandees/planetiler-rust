@@ -41,6 +41,18 @@ pub trait LongLongMap: Send + Sync {
         self.get(key)
     }
 
+    /// Whether [`LongLongMap::will_need`] makes this map read keys in the background, so callers can skip collecting
+    /// keys for maps that ignore it.
+    fn prefetches(&self) -> bool {
+        false
+    }
+
+    /// Hints that `keys` will be looked up soon, so a map on disk can start reading them in the background. Only a
+    /// hint: it never changes what [`LongLongMap::get`] returns.
+    fn will_need(&self, keys: &[i64]) {
+        let _ = keys;
+    }
+
     /// Returns the values for each of `keys`.
     fn multi_get(&self, keys: &[i64]) -> Vec<i64> {
         keys.iter().map(|&k| self.get(k)).collect()
