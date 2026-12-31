@@ -524,10 +524,19 @@ impl Arguments {
         )
     }
 
-    /// Returns a new arguments instance where the value for `key` defaults to `value`.
+    /// Returns a new arguments instance where the value for `key` defaults to `value` when none of its names is set.
+    ///
+    /// `key` is the option's name, or its name with aliases the same way it gets read, e.g. `output|mbtiles`.
     pub fn with_default(&self, key: impl ToString, value: impl ToString) -> Arguments {
         let key = key.to_string();
-        self.or_else(Arguments::of_pairs([(key.trim_start_matches('-'), value.to_string())]))
+        let mut names = key.trim_start_matches('-').split('|').map(str::trim);
+        // A default for the main name alone would beat an alias the user set, since the main name gets looked up
+        // first.
+        if names.clone().any(|name| (self.provider)(&normalize(name)).is_some()) {
+            return self.clone();
+        }
+        let main_name = names.next().unwrap_or_default();
+        self.or_else(Arguments::of_pairs([(main_name, value.to_string())]))
     }
 }
 
@@ -825,6 +834,20 @@ mod tests {
         assert!(!Arguments::of_pairs([("boolean", "false")]).get_boolean("boolean", "list", true));
         assert!(!Arguments::of_pairs([("boolean", "true1")]).get_boolean("boolean", "list", true));
         assert!(!Arguments::of().get_boolean("boolean", "list", false));
+    }
+
+    #[test]
+    fn with_default_only_applies_when_no_name_is_set() {
+        let get = |args: &[&str]| {
+            Arguments::from_args(args).with_default("output|mbtiles", "new.pmtiles").get_string(
+                "output|mbtiles",
+                "output",
+                "old.mbtiles",
+            )
+        };
+        assert_eq!("new.pmtiles", get(&[]));
+        assert_eq!("a.mbtiles", get(&["--output=a.mbtiles"]));
+        assert_eq!("b.mbtiles", get(&["--mbtiles=b.mbtiles"]));
     }
 
     #[test]

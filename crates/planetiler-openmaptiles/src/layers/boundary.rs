@@ -46,7 +46,7 @@ use planetiler_core::util::parse;
 use planetiler_core::util::translations::Translations;
 use planetiler_core::value::{Tags, Value};
 use planetiler_core::vector_tile;
-use tracing::{info, warn};
+use tracing::{debug, warn};
 
 use crate::feature_merge;
 use crate::generated::open_map_tiles_schema::boundary::*;
@@ -146,12 +146,12 @@ impl Boundary {
         Boundary {
             add_country_names: config.arguments.get_boolean(
                 "boundary_country_names",
-                "boundary layer: add left/right codes of neighboring countries",
+                "boundary: add codes of the countries on each side",
                 true,
             ),
             only_osm_boundaries: config.arguments.get_boolean(
                 "boundary_osm_only",
-                "boundary layer: only use OSM, even at low zoom levels",
+                "boundary: only use OSM, even at low zooms",
                 false,
             ),
             min_feature_size_at_max_zoom: config.min_feature_size_at_max_zoom,
@@ -215,8 +215,9 @@ impl Boundary {
     fn prepare_region_polygons(
         &self,
         region_geometries: &HashMap<i64, Vec<Geometry<f64>>>,
+        whole_world: bool,
     ) -> HashMap<i64, PreparedPolygon> {
-        info!("Creating polygons for {} boundaries", region_geometries.len());
+        debug!("Creating polygons for {} boundaries", region_geometries.len());
         let mut country_boundaries = HashMap::new();
         for (region_id, lines) in region_geometries {
             let mut polygonizer = Polygonizer::new();
@@ -233,10 +234,14 @@ impl Boundary {
                 Some(prepared) => {
                     country_boundaries.insert(*region_id, prepared);
                 }
-                None => warn!("Unable to form closed polygon for OSM relation {region_id} (likely missing edges)"),
+                // In an extract, relations that cross its edge can't form a closed polygon, so only the planet warns.
+                None if whole_world => {
+                    warn!("Unable to form closed polygon for OSM relation {region_id} (likely missing edges)")
+                }
+                None => debug!("Unable to form closed polygon for OSM relation {region_id} (likely missing edges)"),
             }
         }
-        info!("Finished creating {} country polygons", country_boundaries.len());
+        debug!("Finished creating {} country polygons", country_boundaries.len());
         country_boundaries
     }
 }
@@ -551,7 +556,8 @@ impl FinishHandler for Boundary {
             let mut state = self.state.lock();
             (std::mem::take(&mut state.region_geometries), std::mem::take(&mut state.boundaries_to_merge))
         };
-        let country_boundaries = self.prepare_region_polygons(&region_geometries);
+        let country_boundaries =
+            self.prepare_region_polygons(&region_geometries, feature_collectors.config.bounds.is_world());
         drop(region_geometries);
         let region_names = self.region_names.read();
 

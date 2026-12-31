@@ -55,5 +55,5 @@ used under the [EPSG terms of use](https://epsg.org/terms-of-use.html). The data
 (with the datum shifts GeoTools selects) and is not the official EPSG dataset; see https://epsg.org for that.
 
 Test resources include small extracts of OpenStreetMap data (© OpenStreetMap contributors,
-[ODbL](https://www.openstreetmap.org/copyright)), Natural Earth (public domain), OSM water polygons (ODbL) and Overture
+[ODbL](https://www.openstreetmap.org/copyright)), Natural Earth (public domain), OSM water polygons (ODbL), OSM lake centerlines (ODbL) and Overture
 Maps samples ([various licenses](https://docs.overturemaps.org/attribution)), copied from Planetiler's test resources.

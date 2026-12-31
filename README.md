@@ -26,8 +26,9 @@ style that uses the [OpenMapTiles schema](https://openmaptiles.org/schema/) (for
 [OSM Bright](https://github.com/openmaptiles/osm-bright-gl-style)) at the archive. MBTiles output can be served
 with [tileserver-gl](https://github.com/maptiler/tileserver-gl) or [martin](https://github.com/maplibre/martin).
 
-The first run downloads about 1.3 GB of global sources (oceans, Natural Earth, lake centerlines) into
-`data/sources/`. Later runs reuse them.
+The first run downloads global sources into `data/sources/`: about 40 MB of Natural Earth tables, plus the parts of the
+ocean polygon (up to 800 MB) and lake centerline (up to 70 MB) GeoParquet files that cover your area. Later runs reuse
+them. Without `--output`, the OpenMapTiles task writes `data/output.pmtiles`.
 
 ## Building a basemap
 
@@ -140,7 +141,7 @@ that you can also run from the CLI, e.g. `planetiler example-toilets --download`
 | GeoPackage | `type: geopackage` / `add_geopackage_source` |
 | GeoJSON (also newline-delimited) | `type: geojson` / `add_geojson_source` |
 | GeoParquet, including [Overture Maps](https://overturemaps.org/) | `add_parquet_source` in Rust; `planetiler overture --base=<dir>` for Overture buildings |
-| Natural Earth (SQLite) | `add_natural_earth_source` in Rust |
+| Natural Earth (SQLite) | `add_natural_earth_source` in Rust; the OpenMapTiles task reads the Shapefiles |
 
 Shapefiles and GeoPackages can be in any projection: EPSG codes, `.prj` files (ESRI and OGC WKT), WKT2 and PROJ
 strings are supported. Grid-based datum shifts (NTv2, NADCON) are not.
@@ -171,7 +172,7 @@ all with their defaults.
 | `--download` | `false` | Download missing sources |
 | `--area` | `monaco` | Geofabrik extract to download (`planet` for the whole world) |
 | `--osm-path` | `data/sources/<area>.osm.pbf` | Local OSM input |
-| `--output` | `data/output.mbtiles` | Output archive |
+| `--output` | `data/output.pmtiles` (OpenMapTiles) | Output archive |
 | `--force` | `false` | Overwrite the output and ignore disk/memory warnings |
 | `--bounds` | whole input | `minlon,minlat,maxlon,maxlat` or `world` |
 | `--polygon` | | `.poly` file to limit output to |

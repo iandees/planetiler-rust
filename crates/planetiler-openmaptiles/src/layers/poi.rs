@@ -69,7 +69,7 @@ use planetiler_core::util::parse;
 use planetiler_core::util::translations::Translations;
 use planetiler_core::value::Value;
 use planetiler_core::vector_tile;
-use tracing::info;
+use tracing::debug;
 
 use crate::generated::open_map_tiles_schema::poi::*;
 use crate::generated::tables::*;
@@ -323,7 +323,7 @@ impl Poi {
 
     fn finish_agg_stops(&self, feature_collectors: &Factory, emit: &mut FeatureConsumer<'_>) {
         let agg_stops = std::mem::take(&mut *self.agg_stops.lock());
-        info!("Processing {} agg_stop sets", agg_stops.len());
+        debug!("Processing {} agg_stop sets", agg_stops.len());
 
         for agg_stop_set in agg_stops.values() {
             if agg_stop_set.len() == 1 {
