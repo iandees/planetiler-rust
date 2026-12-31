@@ -469,10 +469,15 @@ tiles.join()?;
   `file_utils::walk_path_with_pattern`) or a zip containing one shapefile; zip entries are streamed (not extracted)
   through `util::zip_entry_reader` (see below).
   One thread reads records, `available_parallelism` threads decode + reproject, output stays in file order; IDs
-  start at 1 and skip null shapes like Java. Geometries match GeoTools: points, `MultiPoint`, `MultiLineString`,
-  `MultiPolygon` (CW shells, CCW holes assigned to the smallest containing shell). DBF dates become `YYYY-MM-DD`
-  strings; blank numerics are null; charset from `.cpg` (UTF-8, otherwise ISO-8859-1). Bounds filter uses the
-  record bbox in the source CRS. `.prj` files are parsed by `geo::crs` (ESRI, GDAL/OGC WKT1 and WKT2).
+  start at 1 and skip null shapes like Java. Geometries match upstream's `ShpGeometryReader` (Z and M values are
+  dropped): points, `MultiPoint`, `MultiLineString`,
+  `MultiPolygon` (CW shells, CCW holes assigned to the smallest containing shell). Attributes follow upstream's
+  `DbfReader` (upstream #1690), except that dates become `YYYY-MM-DD` strings and `@`/`T` timestamps ISO 8601
+  strings instead of `java.util.Date`. The charset is `ShapefileOptions::charset`, or else the `.cpg` file's (a name
+  or code page number, see `reader::dbf_charset`), or else ISO-8859-1. A file that ends inside a record stops with a
+  warning. Geometries that can't be decoded or reprojected are skipped with a warning; upstream decodes them lazily
+  on the processing threads (#1681), which the decode threads already cover. Bounds filter uses the record bbox in
+  the source CRS. `.prj` files are parsed by `geo::crs` (ESRI, GDAL/OGC WKT1 and WKT2).
 - `GeoPackageReader::new(projection, source, path, tmp_dir, keep_unzipped, Option<&Bounds>)`: rusqlite +
   GeoPackageBinary header parsing (`parse_geometry_header`) + WKB. SRS from `gpkg_spatial_ref_sys` WKT (falls back
   to `organization`/`organization_coordsys_id` EPSG codes), input forced longitude-first like Java. R-tree
