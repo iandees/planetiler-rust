@@ -700,7 +700,7 @@ impl Downloader {
             Done::join_all(downloads.iter().map(Download::done)).on_complete(move |result| {
                 if result.is_ok() {
                     tracing::info!(
-                        "Finished downloading {count} files for {id} ({}B)",
+                        "Finished downloading {count} files for {id} ({})",
                         format::storage(all.iter().map(Download::bytes_downloaded).sum::<u64>() as i64, false)
                     );
                 }
@@ -825,7 +825,7 @@ impl Downloader {
             if file.url() == resource.url { String::new() } else { format!(" (redirected to {})", file.url()) };
         let resume_info = if resuming {
             format!(
-                " (resuming, {}B of {}B left)",
+                " (resuming, {} of {} left)",
                 format::storage(missing as i64, false),
                 format::storage(file.length_bytes() as i64, false)
             )

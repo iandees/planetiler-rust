@@ -45,7 +45,7 @@ pub trait Stats: Send + Sync {
         for (name, file) in self.monitored_files() {
             let size = (file.size_provider)();
             if size > 0 {
-                tracing::info!("\t{name}\t{}B", format::storage(size, false));
+                tracing::info!("\t{name}\t{}", format::storage(size, false));
             }
         }
     }
