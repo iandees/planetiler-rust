@@ -1178,3 +1178,67 @@ fn test_read_sources_together_and_wait_for_previous_sources() {
         }
     }
 }
+
+#[test]
+fn test_explicit_osm_path_does_not_get_default_area_downloaded_into_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let downloader = stub_downloader();
+    let typo = temp.path().join("typo.osm.pbf");
+    let mut planetiler = Planetiler::create(Arguments::from_args(&[
+        tmpdir_arg(temp.path()),
+        "--download".to_string(),
+        format!("--osm-path={}", typo.display()),
+    ]))
+    .unwrap();
+    planetiler.set_downloader(downloader.downloader()).set_profile(planetiler_core::profile::NullProfile);
+
+    let error =
+        planetiler.add_osm_source_for_area("osm", temp.path().join("sources"), "monaco").err().expect("should fail");
+
+    let expected = format!("{} does not exist. Set --area or --osm-url", typo.display());
+    assert!(error.to_string().contains(&expected), "{error:#}");
+    assert!(downloader.requests().is_empty());
+}
+
+#[test]
+fn test_explicit_osm_path_can_be_downloaded_into_with_explicit_source() {
+    for arg in ["--area=monaco", "--osm-url=http://host/monaco.osm.pbf"] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut planetiler = Planetiler::create(Arguments::from_args(&[
+            tmpdir_arg(temp.path()),
+            "--download".to_string(),
+            format!("--osm-path={}", temp.path().join("custom.osm.pbf").display()),
+            arg.to_string(),
+        ]))
+        .unwrap();
+        planetiler.set_profile(planetiler_core::profile::NullProfile);
+
+        planetiler.add_osm_source_for_area("osm", temp.path().join("sources"), "monaco").unwrap();
+    }
+}
+
+#[test]
+fn test_osm_source_for_area() {
+    let temp = tempfile::tempdir().unwrap();
+    let downloader = stub_downloader();
+    let url = "http://host/monaco.osm.pbf";
+    downloader.put(url, &std::fs::read(resource("monaco-latest.osm.pbf")).unwrap());
+    let mut planetiler = Planetiler::create(Arguments::from_args(&[
+        tmpdir_arg(temp.path()),
+        "--download".to_string(),
+        "--area=rhode island".to_string(),
+        format!("--osm-url={url}"),
+    ]))
+    .unwrap();
+    planetiler
+        .set_downloader(downloader.downloader())
+        .set_profile(planetiler_core::profile::NullProfile)
+        .add_osm_source_for_area("osm", temp.path().join("sources"), "monaco")
+        .unwrap()
+        .set_output(temp.path().join("output.mbtiles"))
+        .unwrap();
+
+    planetiler.run().unwrap();
+
+    assert!(temp.path().join("sources").join("rhode_island.osm.pbf").exists());
+}

@@ -482,6 +482,43 @@ impl Planetiler {
         self.add_osm_source_with_url(name, default_path, None)
     }
 
+    /// Adds a new `.osm.pbf` source for the extract named by the `area` argument (default `default_area`), like
+    /// [`Planetiler::add_osm_source_with_url`]: `download_dir/<area>.osm.pbf` downloaded from
+    /// [Geofabrik](https://download.geofabrik.de/), or the latest planet from the
+    /// [AWS Open Data Registry](https://registry.opendata.aws/osm/) for `area=planet`.
+    ///
+    /// A `name_path` that doesn't exist only gets the extract downloaded into it if `area` is set too, and fails with
+    /// an error otherwise, since filling it with `default_area` usually hides a typo in the path.
+    pub fn add_osm_source_for_area(
+        &mut self,
+        name: &str,
+        download_dir: impl Into<PathBuf>,
+        default_area: &str,
+    ) -> anyhow::Result<&mut Self> {
+        let area_is_explicit = self.arguments.contains("area");
+        let area = self.arguments.get_string(
+            "area",
+            &format!(
+                "name of the extract to download if {name}_path or {name}_url are not set (e.g. 'monaco', \
+                 'rhode island', 'australia' or 'planet')"
+            ),
+            default_area,
+        );
+        // every run of other characters becomes one "_"
+        let mut file_name = String::new();
+        for c in area.chars() {
+            if c.is_ascii_alphabetic() {
+                file_name.push(c);
+            } else if !file_name.ends_with('_') {
+                file_name.push('_');
+            }
+        }
+        let path = download_dir.into().join(format!("{file_name}.osm.pbf"));
+        let url =
+            if area.eq_ignore_ascii_case("planet") { "aws:latest".to_string() } else { format!("geofabrik:{area}") };
+        self.add_osm_source_filling_path(name, path, Some(&url), area_is_explicit)
+    }
+
     /// Adds a new `.osm.pbf` source that will be processed when [`Planetiler::run`] is called.
     ///
     /// If the file does not exist and the `download=true` argument is set, then the file will first be downloaded
@@ -494,11 +531,31 @@ impl Planetiler {
         default_path: impl Into<PathBuf>,
         default_url: Option<&str>,
     ) -> anyhow::Result<&mut Self> {
+        self.add_osm_source_filling_path(name, default_path.into(), default_url, true)
+    }
+
+    /// Unless `default_url_fills_path`, `default_url` doesn't get downloaded into a `name_path` set by the user.
+    fn add_osm_source_filling_path(
+        &mut self,
+        name: &str,
+        default_path: PathBuf,
+        default_url: Option<&str>,
+        default_url_fills_path: bool,
+    ) -> anyhow::Result<&mut Self> {
         if self.osm_input_file.is_some() {
             // TODO: support more than one input OSM file
             bail!("Currently only one OSM input file is supported");
         }
-        let path = self.get_path(name, "OSM input file", default_path.into(), default_url);
+        let path_key = format!("{name}_path");
+        let can_fill_path = default_url_fills_path || !self.arguments.contains(&path_key);
+        let path = self.get_path(name, "OSM input file", default_path, default_url.filter(|_| can_fill_path));
+        if !can_fill_path && !self.arguments.contains(&format!("{name}_url")) && !path.exists() {
+            bail!(
+                "{} does not exist. Set --area or --{}-url (with --download) to download it",
+                path.display(),
+                name.replace('_', "-")
+            );
+        }
         let input_file = OsmInputFile::new(&path, self.config.osm_lazy_reads);
         self.osm_input_file = Some(input_file.clone());
         let node_db_path = self.node_db_path.clone();
@@ -992,12 +1049,7 @@ impl Planetiler {
             let (theme, type_) = (theme.to_string(), type_.to_string());
             let (downloader, stac) = (self.downloader.clone(), self.overture_stac.clone());
             move |config: &PlanetilerConfig| {
-                shared_overture_stac(&stac, &downloader, config).get_parquet_urls_from(
-                    &catalog_url,
-                    &theme,
-                    &type_,
-                    &config.bounds,
-                )
+                shared_overture_stac(&stac, &downloader, config).get_parquet_urls_from(&catalog_url, &theme, &type_, &config.bounds)
             }
         };
         let downloader = self.downloader.clone();

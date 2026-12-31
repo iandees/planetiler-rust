@@ -239,6 +239,11 @@ impl Arguments {
         self.get(key).map(|v| v.trim().to_string())
     }
 
+    /// Returns true if `key` is set, for defaults that depend on whether the user set something explicitly.
+    pub fn contains(&self, key: &str) -> bool {
+        self.get(key).is_some()
+    }
+
     /// Returns the trimmed value of an argument, or `default_value` if missing, without logging it.
     pub fn get_arg_or(&self, key: &str, default_value: &str) -> String {
         self.get_arg(key).unwrap_or_else(|| default_value.to_string())
