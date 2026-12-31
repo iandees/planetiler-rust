@@ -208,10 +208,6 @@ impl LongLongMap for ArrayLongLongMapMmap {
         if result == 0 { MISSING_VALUE } else { result }
     }
 
-    fn supports_parallel_writes(&self) -> bool {
-        true
-    }
-
     fn disk_usage_bytes(&self) -> u64 {
         crate::util::file_utils::size(&self.path).unwrap_or(0)
     }
@@ -233,8 +229,9 @@ pub(crate) mod tests {
     use crate::collection::long_long_map::tests::run_sequential_tests;
     use std::sync::Barrier;
 
-    /// Java `ParallelLongLongMapTest`.
-    pub(crate) fn run_parallel_tests(create: &dyn Fn(&Path) -> Box<dyn LongLongMap>) {
+    /// Java `ParallelLongLongMapTest`. `interleaved` also has two writers write keys in between each other's, which
+    /// the compact map does not allow.
+    pub(crate) fn run_parallel_tests(create: &dyn Fn(&Path) -> Box<dyn LongLongMap>, interleaved: bool) {
         // testWaitForBothWritersToClose
         {
             let dir = tempfile::tempdir().unwrap();
@@ -250,7 +247,7 @@ pub(crate) mod tests {
         }
         let limit = 1000i64;
         // testInterleavedWritesFromParallelThreads
-        {
+        if interleaved {
             let dir = tempfile::tempdir().unwrap();
             let map = create(dir.path());
             let ready = Barrier::new(2);
@@ -317,9 +314,10 @@ pub(crate) mod tests {
     #[test]
     fn parallel() {
         for bits in [4, 20] {
-            run_parallel_tests(&|p| {
-                Box::new(ArrayLongLongMapMmap::with_segment_bits(&p.join("node.db"), bits, true).unwrap())
-            });
+            run_parallel_tests(
+                &|p| Box::new(ArrayLongLongMapMmap::with_segment_bits(&p.join("node.db"), bits, true).unwrap()),
+                true,
+            );
         }
     }
 

@@ -12,9 +12,7 @@
 //!
 //! # Design
 //!
-//! - Pass 1 decodes blocks in parallel. When the node location map supports parallel writes, each worker thread
-//!   decodes and processes its own blocks; otherwise worker threads decode blocks (and pre-compute encoded node
-//!   locations) and hand them off in order to a single processing thread, like Java.
+//! - Pass 1: each worker thread decodes and processes its own blocks, writing node locations in parallel.
 //! - Relation info, way-to-relation and relation-to-parent memberships, the role table, and the set of ways in
 //!   multipolygons are built under a lock in pass 1 and frozen (sorted) on first read in pass 2, so pass 2 lookups
 //!   are lock-free.
@@ -33,10 +31,13 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use geo_types::{Coord, Geometry, LineString, Point, Polygon};
+use parking_lot::Mutex;
 use roaring::RoaringTreemap;
 
 use crate::collection::feature_group::{self, FeatureGroup, FeatureSink, RenderedFeatureEncoder};
-use crate::collection::long_long_map::{LongLongMap, LongLongMapType, LongLongMapWriter, MISSING_VALUE, SealOnRead};
+use crate::collection::long_long_map::{
+    LongLongMap, LongLongMapType, LongLongMapWriter, MISSING_VALUE, ReadCache, SealOnRead,
+};
 use crate::collection::long_long_multimap::{self, ReplaceBatch, Replaceable};
 use crate::collection::storage::Storage;
 use crate::config::planetiler_config::PlanetilerConfig;
@@ -64,9 +65,7 @@ use crate::util::format;
 use crate::util::memory_estimator::HasEstimate;
 use crate::util::resource_usage::{ResourceUsage, StorageKind};
 use crate::value::Tags;
-use crate::worker::Done;
 use crate::worker::distributor::Distributor;
-use crate::worker::work_queue::WorkQueue;
 use crate::worker::worker_pipeline::WorkerPipeline;
 
 type HashMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::RandomState>;
@@ -296,9 +295,6 @@ impl HasEstimate for Inner {
     }
 }
 
-/// A precomputed node location (`Some`) when blocks are decoded on a different thread than they are processed.
-type PrecomputedLocation = Option<u64>;
-
 /// Per-thread state for pass 1 (Java `processPass1Blocks` locals).
 struct Pass1Worker<'a> {
     inner: &'a Inner,
@@ -320,7 +316,7 @@ impl<'a> Pass1Worker<'a> {
     }
 
     #[inline]
-    fn process(&mut self, element: OsmElement, location: PrecomputedLocation) -> anyhow::Result<()> {
+    fn process(&mut self, element: OsmElement) -> anyhow::Result<()> {
         if element.id() < 0 {
             anyhow::bail!("Negative OSM element IDs not supported: {element:?}");
         }
@@ -332,14 +328,14 @@ impl<'a> Pass1Worker<'a> {
                     tracing::error!("Error preprocessing OSM node {}: {}", node.id, panic_message(&*e));
                 }
                 // TODO allow limiting node storage to only ones that profile cares about
-                let location = location.unwrap_or_else(|| node.encoded_location());
+                let location = node.encoded_location();
                 match self.node_writer.as_mut() {
                     Some(writer) => writer.put(node.id, location as i64)?,
                     None => anyhow::bail!("Node {} encountered after ways", node.id),
                 }
             }
             OsmElement::Way(way) => {
-                self.finish_nodes();
+                self.finish_nodes()?;
                 self.phases.arrive_and_wait_for_others(Phase::Ways)?;
                 let split_writer = &mut self.way_split_writer;
                 let result = catch_unwind(AssertUnwindSafe(|| {
@@ -354,7 +350,7 @@ impl<'a> Pass1Worker<'a> {
                 self.max_way_id = self.max_way_id.max(way.id);
             }
             OsmElement::Relation(relation) => {
-                self.finish_nodes();
+                self.finish_nodes()?;
                 self.phases.arrive(Phase::Relations)?;
                 let inner = self.inner;
                 let result = catch_unwind(AssertUnwindSafe(|| {
@@ -407,150 +403,30 @@ impl<'a> Pass1Worker<'a> {
         Ok(())
     }
 
-    /// Stores locations of nodes that were already preprocessed on a parse thread.
-    fn process_preprocessed_nodes(&mut self, nodes: &[(i64, u64)]) -> anyhow::Result<()> {
-        self.phases.arrive_and_wait_for_others_many(Phase::Nodes, nodes.len())?;
-        if !nodes.is_empty() {
-            let Some(writer) = self.node_writer.as_mut() else {
-                anyhow::bail!("Node {} encountered after ways", nodes[0].0);
-            };
-            for &(id, location) in nodes {
-                writer.put(id, location as i64)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Counts ways that were already preprocessed on a parse thread.
-    fn process_preprocessed_ways(&mut self, n: usize) -> anyhow::Result<()> {
-        if n > 0 {
-            self.finish_nodes();
-            self.phases.arrive_and_wait_for_others_many(Phase::Ways, n)?;
-        }
-        Ok(())
-    }
-
     /// Flushes node locations once this worker is done with nodes (Java `whenWorkerFinishes(NODES, nodeWriter::close)`).
     #[inline]
-    fn finish_nodes(&mut self) {
-        if self.node_writer.is_some() {
-            self.node_writer = None;
+    fn finish_nodes(&mut self) -> anyhow::Result<()> {
+        match self.node_writer.take() {
+            Some(mut writer) => writer.finish(),
+            None => Ok(()),
+        }
+    }
+
+    /// Ends the block of node IDs written by the current input block.
+    #[inline]
+    fn finish_block(&mut self) -> anyhow::Result<()> {
+        match self.node_writer.as_mut() {
+            Some(writer) => writer.finish_block(),
+            None => Ok(()),
         }
     }
 
     fn finish(mut self) -> anyhow::Result<()> {
-        self.finish_nodes();
+        self.finish_nodes()?;
         // closing can block waiting for other threads to catch up, so only close after finishing successfully
         self.phases.close()?;
         self.inner.max_way_id.fetch_max(self.max_way_id, Ordering::Relaxed);
         Ok(())
-    }
-}
-
-/// A block decoded on a parse thread for the single-threaded pass 1 writer.
-///
-/// Nodes at the start of the block were already preprocessed by the profile on the parse thread and reduced to
-/// `(id, encoded location)` pairs; the remaining elements (normally a whole block of ways or relations) are handed
-/// to the processing thread as-is.
-struct ParsedBlock {
-    nodes: Vec<(i64, u64)>,
-    /// number of ways after the nodes that were already preprocessed on the parse thread
-    num_ways: usize,
-    others: Vec<OsmElement>,
-}
-
-/// Tracks which pass 1 blocks (numbered in file order) have finished preprocessing their nodes on parse threads.
-#[derive(Default)]
-struct BlockWatermark {
-    /// (number of leading blocks that are done, done blocks after the first one that is not)
-    state: parking_lot::Mutex<(u64, std::collections::BTreeSet<u64>)>,
-    cond: parking_lot::Condvar,
-}
-
-impl BlockWatermark {
-    fn mark(&self, seq: u64) {
-        let mut state = self.state.lock();
-        if seq == state.0 {
-            state.0 += 1;
-            loop {
-                let next = state.0;
-                if !state.1.remove(&next) {
-                    break;
-                }
-                state.0 += 1;
-            }
-            self.cond.notify_all();
-        } else {
-            state.1.insert(seq);
-        }
-    }
-
-    /// Blocks until every block before `seq` is done.
-    fn wait_for_blocks_before(&self, seq: u64) {
-        let mut state = self.state.lock();
-        while state.0 < seq {
-            self.cond.wait(&mut state);
-        }
-    }
-}
-
-/// Marks a block as done with its nodes when its first way is reached, or when it is dropped (block finished or
-/// failed), so that later blocks never wait on it forever.
-struct NodesDone<'a> {
-    watermark: &'a BlockWatermark,
-    seq: u64,
-    marked: bool,
-}
-
-impl NodesDone<'_> {
-    fn mark_and_wait_for_earlier(&mut self) {
-        if !self.marked {
-            self.marked = true;
-            self.watermark.mark(self.seq);
-        }
-        self.watermark.wait_for_blocks_before(self.seq);
-    }
-}
-
-impl Drop for NodesDone<'_> {
-    fn drop(&mut self) {
-        if !self.marked {
-            self.watermark.mark(self.seq);
-        }
-    }
-}
-
-/// Pass 1 way preprocessing on a parse thread (profile `preprocess_osm_way` and the way splitter).
-struct WayPreprocessor<'a> {
-    inner: &'a Inner,
-    way_split_writer: Box<dyn PerThreadWriter + 'a>,
-    max_way_id: i64,
-}
-
-impl<'a> WayPreprocessor<'a> {
-    fn new(inner: &'a Inner) -> WayPreprocessor<'a> {
-        WayPreprocessor { inner, way_split_writer: inner.way_splitter.writer_for_thread(), max_way_id: i64::MIN }
-    }
-
-    #[inline]
-    fn process(&mut self, way: &Way) {
-        let profile = &*self.inner.profile;
-        let split_writer = &mut self.way_split_writer;
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            profile.preprocess_osm_way(way);
-            if profile.split_osm_way_at_intersections(way) {
-                split_writer.add_way(&way.nodes);
-            }
-        }));
-        if let Err(e) = result {
-            tracing::error!("Error preprocessing OSM way {}: {}", way.id, panic_message(&*e));
-        }
-        self.max_way_id = self.max_way_id.max(way.id);
-    }
-
-    /// Flushes the way splitter writer and records the largest way ID seen.
-    fn finish(self) {
-        self.inner.max_way_id.fetch_max(self.max_way_id, Ordering::Relaxed);
     }
 }
 
@@ -686,95 +562,24 @@ impl OsmReader {
             .add_in_memory_object("hppc", inner.clone())
             .new_line();
 
-        let done: Done = if inner.node_location_db.supports_parallel_writes() {
-            // If the node location writer supports parallel writes, then parse, process, and write node locations
-            // from worker threads
-            let parse_threads = 1.max(if threads < 8 { threads } else { threads - 1 });
-            inner.pass1_phaser.register_workers(parse_threads);
-            let source = inner.block_source.clone();
-            let worker_inner = inner.clone();
-            let pipeline = WorkerPipeline::start("osm_pass1", stats.clone())
-                .from_generator("read", move |next| {
-                    source.for_each_block(&mut |block| {
-                        next.accept(block);
-                        Ok(())
-                    })
-                })
-                .add_buffer("pbf_blocks", parse_threads * 2)
-                .sink_to("process", parse_threads, move |blocks| {
-                    worker_inner.process_pass1_blocks(blocks.map(|block| block.into_elements()))
-                });
-            loggers = loggers.add_pipeline_stats(&pipeline);
-            pipeline.done()
-        } else {
-            // If the node location writer requires sequential writes, then the reader hands off the block to workers
-            // and a handle that the result will go on to the single-threaded writer, and the writer emits new nodes
-            // when they are ready
-            let parse_threads = 1.max(if threads < 8 { threads } else { threads - 2 });
-            let pending_blocks = parse_threads * 2;
-            // parsed blocks waiting for the (in order) writer: a deeper window than the parse queue so a slow block
-            // at the head does not stall the reader and starve the other parse threads
-            let parsed_window = parse_threads * 8;
-            type Pending = crossbeam_channel::Receiver<anyhow::Result<ParsedBlock>>;
-            type ToParse = (
-                crate::reader::osm::osm_block_source::Block,
-                crossbeam_channel::Sender<anyhow::Result<ParsedBlock>>,
-                u64,
-            );
-            inner.pass1_phaser.register_workers(1);
-            let parsed_batches: WorkQueue<Pending> = WorkQueue::new("elements", parsed_window, 1, stats);
-            let source = inner.block_source.clone();
-            let parse_inner = inner.clone();
-            let batches = parsed_batches.clone();
-            let watermark = BlockWatermark::default();
-            let read_branch = WorkerPipeline::start("osm_pass1", stats.clone())
-                .from_generator("read", move |next: &mut crate::worker::work_queue::WorkQueueWriter<ToParse>| {
-                    // close the queue of parsed batches even if reading fails so the process thread finishes
-                    struct CloseOnDrop<'q>(&'q WorkQueue<Pending>);
-                    impl Drop for CloseOnDrop<'_> {
-                        fn drop(&mut self) {
-                            self.0.close();
-                        }
-                    }
-                    let mut enqueuer = batches.thread_local_writer();
-                    let _close = CloseOnDrop(&batches);
-                    let mut seq = 0;
-                    source.for_each_block(&mut |block| {
-                        let (tx, rx) = crossbeam_channel::bounded(1);
-                        enqueuer.accept(rx);
-                        next.accept((block, tx, seq));
-                        seq += 1;
-                        Ok(())
-                    })?;
-                    enqueuer.flush();
+        // parse, process, and write node locations from worker threads
+        let parse_threads = 1.max(if threads < 8 { threads } else { threads - 1 });
+        inner.pass1_phaser.register_workers(parse_threads);
+        let source = inner.block_source.clone();
+        let worker_inner = inner.clone();
+        let pipeline = WorkerPipeline::start("osm_pass1", stats.clone())
+            .from_generator("read", move |next| {
+                source.for_each_block(&mut |block| {
+                    next.accept(block);
                     Ok(())
                 })
-                .add_buffer("pbf_blocks", pending_blocks)
-                .sink_to("parse", parse_threads, move |blocks| {
-                    let mut ways = WayPreprocessor::new(&parse_inner);
-                    for (block, result, seq) in blocks {
-                        let mut nodes_done = NodesDone { watermark: &watermark, seq, marked: false };
-                        let parsed = block
-                            .into_elements()
-                            .and_then(|elements| parse_inner.parse_pass1_block(elements, &mut nodes_done, &mut ways));
-                        drop(nodes_done);
-                        // the receiver is gone if processing failed
-                        let _ = result.send(parsed);
-                    }
-                    ways.finish();
-                    Ok(())
-                });
-            let worker_inner = inner.clone();
-            let process_branch = WorkerPipeline::start("osm_pass1", stats.clone())
-                .read_from_queue(parsed_batches)
-                .sink_to("process", 1, move |pending| {
-                    worker_inner.process_pass1_parsed_blocks(pending.map(|rx| {
-                        rx.recv().map_err(|_| anyhow::anyhow!("block parser failed")).and_then(|result| result)
-                    }))
-                });
-            loggers = loggers.add_pipeline_stats(&read_branch).add_pipeline_stats(&process_branch);
-            Done::join_all([read_branch.done(), process_branch.done()])
-        };
+            })
+            .add_buffer("pbf_blocks", parse_threads * 2)
+            .sink_to("process", parse_threads, move |blocks| {
+                worker_inner.process_pass1_blocks(blocks.map(|block| block.into_elements()))
+            });
+        loggers = loggers.add_pipeline_stats(&pipeline);
+        let done = pipeline.done();
 
         loggers.await_and_log(&done, config.log_interval)?;
 
@@ -975,7 +780,7 @@ impl OsmReader {
 
     fn new_node_location_provider_for(inner: &Arc<Inner>) -> Arc<NodeLocations> {
         // copy the name so each thread increments its own reference count
-        Arc::new(NodeLocations { inner: inner.clone(), name: Arc::from(&*inner.name) })
+        Arc::new(NodeLocations { inner: inner.clone(), name: Arc::from(&*inner.name), cache: Default::default() })
     }
 
     /// Creates the source feature for a node in pass 2 (Java `processNodePass2`).
@@ -1031,27 +836,18 @@ impl OsmReader {
     ) -> ResourceUsage {
         let nodes = estimate_num_nodes(osm_file_size);
         let max_node_id = estimate_max_node_id(osm_file_size);
-        // sparsearray and sortedtable keep ~4 bytes per 256-ID chunk that has nodes, plus ~210 bytes per 131,072-ID
-        // page that has nodes: dense on the planet, but on an extract each node may be in its own chunk and page
-        let in_memory_index = nodes.min(max_node_id / 256) * 4 + nodes.min(max_node_id / 131_072) * 210;
         let check = ResourceUsage::new("nodemap");
         let kind = storage_kind(storage);
         match map_type {
             LongLongMapType::Noop => {}
-            LongLongMapType::SparseArray => {
-                check.add_memory(in_memory_index, "sparsearray node location in-memory index").add_storage(
+            // ~4.1 bytes per node on the planet and 4.4 on Massachusetts, plus 1 MB for small extracts, whose sparser
+            // node ids compress less (Monaco: 5.7), and a directory of ~30 bytes per few thousand nodes in memory
+            LongLongMapType::Compact => {
+                check.add_memory(nodes / 100, "compact node location directory").add_storage(
                     path,
                     kind,
-                    9 * nodes,
-                    "sparsearray node location cache",
-                );
-            }
-            LongLongMapType::SortedTable => {
-                check.add_memory(in_memory_index, "sortedtable node location in-memory index").add_storage(
-                    path,
-                    kind,
-                    12 * nodes,
-                    "sortedtable node location cache",
+                    nodes * 9 / 2 + (1 << 20),
+                    "compact node location cache",
                 );
             }
             LongLongMapType::Array => {
@@ -1059,7 +855,7 @@ impl OsmReader {
                     path,
                     kind,
                     8 * max_node_id,
-                    "array node location cache (switch to sparsearray to reduce size)",
+                    "array node location cache (switch to compact to reduce size)",
                 );
             }
         }
@@ -1137,69 +933,9 @@ impl Inner {
         let mut worker = Pass1Worker::new(self);
         for block in blocks {
             for element in block? {
-                worker.process(element, None)?;
+                worker.process(element)?;
             }
-            self.pass1_blocks.inc();
-        }
-        worker.finish()
-    }
-
-    /// Decodes a block on a parse thread for the single-threaded pass 1 writer: preprocesses leading nodes and
-    /// pre-computes their encoded locations since that is fairly expensive and should be done in parallel, then
-    /// preprocesses the ways that follow them (profile `preprocess_osm_way` and the way splitter) in parallel too.
-    ///
-    /// All node blocks come before way blocks, and before preprocessing its first way a parse thread waits until
-    /// every earlier block has finished preprocessing its nodes, so every `preprocess_osm_node` call still finishes
-    /// before the first `preprocess_osm_way` call. Relations (and anything out of order) go to the writer as-is.
-    fn parse_pass1_block(
-        &self,
-        elements: impl Iterator<Item = OsmElement>,
-        nodes_done: &mut NodesDone<'_>,
-        ways: &mut WayPreprocessor<'_>,
-    ) -> anyhow::Result<ParsedBlock> {
-        let mut nodes = Vec::new();
-        let mut num_ways = 0;
-        let mut others = Vec::new();
-        let profile = &*self.profile;
-        for element in elements {
-            match element {
-                OsmElement::Node(node) if num_ways == 0 && others.is_empty() => {
-                    if node.id < 0 {
-                        anyhow::bail!("Negative OSM element IDs not supported: {node:?}");
-                    }
-                    if let Err(e) = catch_unwind(AssertUnwindSafe(|| profile.preprocess_osm_node(&node))) {
-                        tracing::error!("Error preprocessing OSM node {}: {}", node.id, panic_message(&*e));
-                    }
-                    nodes.push((node.id, node.encoded_location()));
-                }
-                OsmElement::Way(way) if others.is_empty() => {
-                    if way.id < 0 {
-                        anyhow::bail!("Negative OSM element IDs not supported: {way:?}");
-                    }
-                    if num_ways == 0 {
-                        nodes_done.mark_and_wait_for_earlier();
-                    }
-                    ways.process(&way);
-                    num_ways += 1;
-                }
-                other => others.push(other),
-            }
-        }
-        Ok(ParsedBlock { nodes, num_ways, others })
-    }
-
-    fn process_pass1_parsed_blocks(
-        &self,
-        blocks: impl Iterator<Item = anyhow::Result<ParsedBlock>>,
-    ) -> anyhow::Result<()> {
-        let mut worker = Pass1Worker::new(self);
-        for block in blocks {
-            let ParsedBlock { nodes, num_ways, others } = block?;
-            worker.process_preprocessed_nodes(&nodes)?;
-            worker.process_preprocessed_ways(num_ways)?;
-            for element in others {
-                worker.process(element, None)?;
-            }
+            worker.finish_block()?;
             self.pass1_blocks.inc();
         }
         worker.finish()
@@ -1353,12 +1089,18 @@ pub struct NodeLocations {
     inner: Arc<Inner>,
     /// per-thread copy of the source name
     name: Arc<str>,
+    /// decoded node locations cached between lookups; uncontended since each thread has its own provider
+    cache: Mutex<ReadCache>,
 }
 
 impl NodeLocations {
     #[inline]
-    fn get(&self, id: i64) -> anyhow::Result<Coord<f64>> {
-        let encoded = self.inner.node_location_db.get(id);
+    fn get(&self, id: i64, cache: Option<&mut ReadCache>) -> anyhow::Result<Coord<f64>> {
+        let db = &self.inner.node_location_db;
+        let encoded = match cache {
+            Some(cache) => db.get_cached(id, cache),
+            None => db.get(id),
+        };
         if encoded == MISSING_VALUE {
             anyhow::bail!("Missing location for node: {id}");
         }
@@ -1369,13 +1111,15 @@ impl NodeLocations {
 
 impl NodeLocationProvider for NodeLocations {
     fn get_coordinate(&self, id: i64) -> anyhow::Result<Coord<f64>> {
-        self.get(id)
+        self.get(id, self.cache.try_lock().as_deref_mut())
     }
 
     fn get_way_geometry(&self, node_ids: &[i64]) -> anyhow::Result<Vec<Coord<f64>>> {
         let mut result = Vec::with_capacity(node_ids.len());
+        // a thread that shares another thread's provider reads the map directly instead of waiting for the cache
+        let mut cache = self.cache.try_lock();
         for &id in node_ids {
-            result.push(self.get(id)?);
+            result.push(self.get(id, cache.as_deref_mut())?);
         }
         Ok(result)
     }
@@ -1770,7 +1514,7 @@ mod tests {
         OsmReader::new(
             "osm",
             ElementsBlockSource::default(),
-            Arc::from(long_long_map::new_in_memory_sorted_table()),
+            Arc::from(long_long_map::new_in_memory()),
             Box::new(long_long_multimap::new_in_memory_replaceable_multimap()),
             Arc::new(profile),
             stats,
@@ -2741,12 +2485,12 @@ mod tests {
     }
 
     #[test]
-    fn test_monaco_sequential_node_map() {
-        run_monaco(LongLongMapType::SparseArray);
+    fn test_monaco_compact_node_map() {
+        run_monaco(LongLongMapType::Compact);
     }
 
     #[test]
-    fn test_monaco_parallel_node_map() {
+    fn test_monaco_array_node_map() {
         run_monaco(LongLongMapType::Array);
     }
 }

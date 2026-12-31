@@ -3,23 +3,21 @@
 //! See [`LongLongMapType`] for the available implementations and [`Storage`] for the storage options. Use
 //! [`from_config`] / [`from`] to construct one.
 //!
-//! Threading model (same as Java): one or more writer threads each obtain a [`LongLongMapWriter`] via
-//! [`LongLongMap::new_writer`], write all values, and drop the writer. Then any number of threads may call
-//! [`LongLongMap::get`] concurrently. The first read "freezes" the map; writes after that fail.
-//! [`LongLongMap::supports_parallel_writes`] replaces Java's `instanceof ParallelWrites` check: maps that return
-//! `false` only allow one writer at a time and require ascending keys.
+//! Threading model (same as Java): many threads write at once, each through its own [`LongLongMapWriter`] from
+//! [`LongLongMap::new_writer`], one block of keys at a time ([`LongLongMapWriter::finish_block`] ends a block). Each
+//! block's keys are ascending and must not interleave with any other block's keys, so with sorted input such as OSM
+//! `.pbf` files use one block per block of input. Once every writer is dropped, many threads may read concurrently. The
+//! first read "freezes" the map; writes after that fail.
 
 use std::fmt;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Once, OnceLock};
 
 use parking_lot::{Mutex, MutexGuard};
 
-use super::append_store::{SmallLongs, create_ints, create_longs};
 use super::array_long_long_map_mmap::ArrayLongLongMapMmap;
 use super::array_long_long_map_ram::ArrayLongLongMapRam;
-use super::sorted_table_long_long_map::SortedTableLongLongMap;
-use super::sparse_array_long_long_map::SparseArrayLongLongMap;
+use super::compact_long_long_map::{CompactCache, CompactLongLongMap};
 use super::storage::{Storage, StorageParams};
 
 /// Value returned by [`LongLongMap::get`] for keys that have no value.
@@ -27,22 +25,26 @@ pub const MISSING_VALUE: i64 = i64::MIN;
 
 /// A map from `i64` keys (OSM node IDs) to `i64` values.
 pub trait LongLongMap: Send + Sync {
-    /// Returns a handle a single thread can use to write into this map. Drop it when finished writing.
-    ///
-    /// For sequential-write maps only one writer may be open at a time; opening a second one panics.
+    /// Returns a handle a single thread can use to write blocks of keys into this map. Drop it when finished writing.
+    /// Writers may hold buffers, so create one per thread, not one per block.
     fn new_writer(&self) -> Box<dyn LongLongMapWriter + '_>;
 
     /// Returns the value for `key` or [`MISSING_VALUE`]. Safe to call from many threads after all writers have been
     /// dropped. After the first read, all writes fail.
     fn get(&self, key: i64) -> i64;
 
+    /// Like [`LongLongMap::get`], but may keep state in `cache` between calls (e.g. decoded blocks), so that lookups
+    /// of nearby keys in a row are much faster. Each thread needs its own `cache` (Java `newReader()`).
+    #[inline]
+    fn get_cached(&self, key: i64, cache: &mut ReadCache) -> i64 {
+        let _ = cache;
+        self.get(key)
+    }
+
     /// Returns the values for each of `keys`.
     fn multi_get(&self, keys: &[i64]) -> Vec<i64> {
         keys.iter().map(|&k| self.get(k)).collect()
     }
-
-    /// Whether multiple writers may write concurrently from different threads (Java `ParallelWrites`).
-    fn supports_parallel_writes(&self) -> bool;
 
     fn disk_usage_bytes(&self) -> u64 {
         0
@@ -55,9 +57,26 @@ pub trait LongLongMap: Send + Sync {
 
 /// A handle for a single thread to use to insert into a [`LongLongMap`]. Writes are flushed when dropped.
 pub trait LongLongMapWriter {
-    /// Writes the value for a key. Calls must come from a single thread, in ascending order by key for
-    /// sequential-write maps. Fails on out-of-order keys or if the map has already been read from.
+    /// Writes the value for a key. Keys must be ascending within a block. Fails after the map has been read from.
     fn put(&mut self, key: i64, value: i64) -> anyhow::Result<()>;
+
+    /// Ends a block of keys: keys written after this call may be lower than the ones before it, and other writers may
+    /// write keys between them.
+    fn finish_block(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Flushes everything written, returning errors that dropping the writer could only report on the first read. The
+    /// writer may not be used afterwards.
+    fn finish(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// Per-thread state for [`LongLongMap::get_cached`].
+#[derive(Default)]
+pub struct ReadCache {
+    pub(crate) compact: Option<Box<CompactCache>>,
 }
 
 /// Which long map implementation to use.
@@ -65,38 +84,45 @@ pub trait LongLongMapWriter {
 pub enum LongLongMapType {
     /// Ignore writes and panic on reads.
     Noop,
-    /// Store an ordered list of keys, and an ordered list of values, and on read do a binary search on keys to find
-    /// the index of the value to read. Uses exactly 12 bytes per value stored so is ideal for small extracts.
-    /// Requires ordered writes from a single thread.
-    SortedTable,
-    /// Stores values in many small arrays indexed by key, compressing large ranges from the key space. Uses ~9 bytes
-    /// per value as the input approaches full planet size. Requires ordered writes from a single thread.
-    SparseArray,
-    /// Stores values indexed by key without compressing unused ranges so writes can come from many threads in
-    /// parallel. Uses exactly `maxNodeId * 8` bytes.
+    /// Stores values compressed in blocks of 64 consecutive keys, using ~4-5 bytes per node location on OSM data
+    /// however large the node ids get, with parallel writes. Requires input sorted by key.
+    Compact,
+    /// Stores values indexed by key without compressing unused ranges. Uses `maxNodeId * 8` bytes, so it is only faster
+    /// than [`LongLongMapType::Compact`] when that fits in RAM.
     Array,
 }
 
 impl LongLongMapType {
-    pub const VALUES: [LongLongMapType; 4] =
-        [LongLongMapType::Noop, LongLongMapType::SortedTable, LongLongMapType::SparseArray, LongLongMapType::Array];
+    pub const VALUES: [LongLongMapType; 3] = [LongLongMapType::Noop, LongLongMapType::Compact, LongLongMapType::Array];
 
     pub fn id(&self) -> &'static str {
         match self {
             LongLongMapType::Noop => "noop",
-            LongLongMapType::SortedTable => "sortedtable",
-            LongLongMapType::SparseArray => "sparsearray",
+            LongLongMapType::Compact => "compact",
             LongLongMapType::Array => "array",
         }
     }
 
     /// Returns the type associated with `id` (case-insensitive) or an error if no match is found.
+    ///
+    /// The removed `sparsearray` and `sortedtable` types return [`LongLongMapType::Compact`], with a warning.
     pub fn from_id(id: &str) -> anyhow::Result<LongLongMapType> {
         let id = id.trim();
-        LongLongMapType::VALUES
-            .into_iter()
-            .find(|t| t.id().eq_ignore_ascii_case(id))
-            .ok_or_else(|| anyhow::anyhow!("Unexpected long long map type: {id}"))
+        if let Some(found) = LongLongMapType::VALUES.into_iter().find(|t| t.id().eq_ignore_ascii_case(id)) {
+            return Ok(found);
+        }
+        if id.eq_ignore_ascii_case("sparsearray") || id.eq_ignore_ascii_case("sortedtable") {
+            // the type is parsed several times per run, warn once
+            static WARNED: Once = Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    "--nodemap-type={id} was removed, using --nodemap-type={} instead",
+                    LongLongMapType::Compact.id()
+                );
+            });
+            return Ok(LongLongMapType::Compact);
+        }
+        anyhow::bail!("Unexpected long long map type: {id}")
     }
 }
 
@@ -119,11 +145,7 @@ pub fn from(
 ) -> anyhow::Result<Box<dyn LongLongMap>> {
     Ok(match map_type {
         LongLongMapType::Noop => Box::new(NoopLongLongMap),
-        LongLongMapType::SparseArray => Box::new(SparseArrayLongLongMap::new(create_longs(storage, params)?)),
-        LongLongMapType::SortedTable => Box::new(SortedTableLongLongMap::new(
-            Box::new(SmallLongs::new(|i| create_ints(storage, &params.resolve(&format!("keys-{i}"))))?),
-            create_longs(storage, &params.resolve("values"))?,
-        )),
+        LongLongMapType::Compact => Box::new(CompactLongLongMap::new(storage, params)?),
         LongLongMapType::Array => match storage {
             Storage::Mmap => Box::new(ArrayLongLongMapMmap::new(&params.path, params.madvise)?),
             Storage::Ram | Storage::Direct => Box::new(ArrayLongLongMapRam::new()),
@@ -131,9 +153,9 @@ pub fn from(
     })
 }
 
-/// Returns a new map using [`LongLongMapType::SortedTable`] and [`Storage::Ram`].
-pub fn new_in_memory_sorted_table() -> Box<dyn LongLongMap> {
-    from(LongLongMapType::SortedTable, Storage::Ram, &StorageParams::default()).expect("in-memory map")
+/// Returns a new map using [`LongLongMapType::Compact`] and [`Storage::Ram`].
+pub fn new_in_memory() -> Box<dyn LongLongMap> {
+    from(LongLongMapType::Compact, Storage::Ram, &StorageParams::default()).expect("in-memory map")
 }
 
 /// Returns a map that stores no data and panics on read.
@@ -158,10 +180,6 @@ impl LongLongMap for NoopLongLongMap {
     fn get(&self, _key: i64) -> i64 {
         panic!("get not supported on noop LongLongMap");
     }
-
-    fn supports_parallel_writes(&self) -> bool {
-        true
-    }
 }
 
 /// Holds mutable state `T` that is built by (single-threaded) writes, then frozen on the first read so that reads
@@ -174,16 +192,6 @@ pub(crate) struct SealOnRead<T> {
 impl<T> SealOnRead<T> {
     pub(crate) fn new(value: T) -> SealOnRead<T> {
         SealOnRead { building: Mutex::new(Some(value)), frozen: OnceLock::new() }
-    }
-
-    /// Mutable access to the building state without locking, or `None` if already frozen.
-    pub(crate) fn get_mut(&mut self) -> Option<&mut T> {
-        self.building.get_mut().as_mut()
-    }
-
-    /// Locks the building state for writing. Panics if another writer holds the lock.
-    pub(crate) fn lock_for_write(&self) -> MutexGuard<'_, Option<T>> {
-        self.building.try_lock().expect("only one writer may be open at a time on a sequential-write map")
     }
 
     /// Locks the building state, blocking until any other writer is done.
@@ -224,26 +232,9 @@ impl<T> SealOnRead<T> {
     }
 }
 
-/// A [`LongLongMapWriter`] for sequential-write maps that holds the map's write lock for its lifetime.
-pub(crate) struct SequentialWriter<'a, T, F: FnMut(&mut T, i64, i64) -> anyhow::Result<()>> {
-    pub(crate) guard: MutexGuard<'a, Option<T>>,
-    pub(crate) put: F,
-}
-
-impl<T, F: FnMut(&mut T, i64, i64) -> anyhow::Result<()>> LongLongMapWriter for SequentialWriter<'_, T, F> {
-    #[inline]
-    fn put(&mut self, key: i64, value: i64) -> anyhow::Result<()> {
-        match self.guard.as_mut() {
-            Some(state) => (self.put)(state, key, value),
-            None => anyhow::bail!("Cannot write to map after it has been read"),
-        }
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::collection::append_store_ram::AppendStoreRam;
 
     /// Shared test cases from Java `LongLongMapTest`, run against a fresh map from `create` for each case.
     /// A map plus the temp dir it stores data in (map dropped first).
@@ -326,23 +317,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn sorted_table() {
-        run_sequential_tests(&|_| {
-            Box::new(SortedTableLongLongMap::new(
-                Box::new(SmallLongs::new(|_| Ok(Box::new(AppendStoreRam::<i32>::new()) as _)).unwrap()),
-                Box::new(AppendStoreRam::<i64>::new()),
-            ))
-        });
-    }
-
-    #[test]
-    fn sparse_array() {
-        run_sequential_tests(&|_| Box::new(SparseArrayLongLongMap::new(Box::new(AppendStoreRam::<i64>::new()))));
-    }
-
-    #[test]
     fn type_from_id() {
-        assert_eq!(LongLongMapType::SparseArray, LongLongMapType::from_id("SparseArray").unwrap());
+        assert_eq!(LongLongMapType::Array, LongLongMapType::from_id("Array").unwrap());
+        assert_eq!(LongLongMapType::Compact, LongLongMapType::from_id(" compact ").unwrap());
+        assert_eq!(LongLongMapType::Compact, LongLongMapType::from_id("SparseArray").unwrap());
+        assert_eq!(LongLongMapType::Compact, LongLongMapType::from_id("sortedtable").unwrap());
         assert!(LongLongMapType::from_id("bad").is_err());
     }
 
@@ -364,8 +343,14 @@ pub(crate) mod tests {
                 } else {
                     estimate.get(&[&crate::util::resource_usage::MEMORY])
                 };
-                if map_type != LongLongMapType::Noop {
-                    assert!(usage > 60e9 as u64 && usage < 120e9 as u64, "{variant}: {usage}");
+                match map_type {
+                    LongLongMapType::Noop => {}
+                    LongLongMapType::Compact => {
+                        assert!(usage > 30e9 as u64 && usage < 50e9 as u64, "{variant}: {usage}");
+                    }
+                    LongLongMapType::Array => {
+                        assert!(usage > 60e9 as u64 && usage < 120e9 as u64, "{variant}: {usage}");
+                    }
                 }
                 let map = from(map_type, storage, &params).unwrap();
                 {
@@ -380,10 +365,6 @@ pub(crate) mod tests {
                 }
             }
         }
-        let map = from_config("sparsearray", "ram", &dir.path().join("x"), false).unwrap();
-        assert!(!map.supports_parallel_writes());
-        let map = from_config("array", "mmap", &dir.path().join("y"), false).unwrap();
-        assert!(map.supports_parallel_writes());
     }
 
     #[test]

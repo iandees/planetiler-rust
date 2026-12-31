@@ -300,7 +300,7 @@ pub fn process_osm_features(ctx: &RunContext<'_>, elements: &[OsmElement]) -> an
     let reader = OsmReader::new_in_memory_multipolygons(
         "osm",
         osm_elements_block_source(elements),
-        Arc::from(long_long_map::new_in_memory_sorted_table()),
+        Arc::from(long_long_map::new_in_memory()),
         ctx.profile_arc.clone(),
         InMemoryStats::arc(),
     );

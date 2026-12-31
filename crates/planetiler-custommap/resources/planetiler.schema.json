@@ -250,8 +250,7 @@
             {
               "enum": [
                 "array",
-                "sparsearray",
-                "sortedtable",
+                "compact",
                 "noop"
               ]
             }

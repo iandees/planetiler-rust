@@ -139,10 +139,6 @@ impl LongLongMap for ArrayLongLongMapRam {
         }
     }
 
-    fn supports_parallel_writes(&self) -> bool {
-        true
-    }
-
     fn estimate_memory_usage_bytes(&self) -> u64 {
         let segs = self.num_segments.load(Ordering::Relaxed) as u64;
         segs * ((8u64 << self.segment_bits) + 16)
@@ -164,9 +160,10 @@ mod tests {
     #[test]
     fn parallel() {
         for bits in [4, 10] {
-            crate::collection::array_long_long_map_mmap::tests::run_parallel_tests(&|_| {
-                Box::new(ArrayLongLongMapRam::with_segment_bits(bits))
-            });
+            crate::collection::array_long_long_map_mmap::tests::run_parallel_tests(
+                &|_| Box::new(ArrayLongLongMapRam::with_segment_bits(bits)),
+                true,
+            );
         }
     }
 }

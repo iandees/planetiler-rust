@@ -179,7 +179,7 @@ all with their defaults.
 | `--threads` | all cores | Worker threads |
 | `--tmpdir` | `data/tmp` | Temporary files; put it on a fast SSD with free space |
 | `--storage` | `mmap` | Temp storage: `mmap` (on disk, memory-mapped) or `ram` |
-| `--nodemap-type` | `sparsearray` | Node location map: `sparsearray`, `array` (best for the planet), `sortedtable` |
+| `--nodemap-type` | `compact` | Node location map: `compact` (compressed, ~4-5 bytes per node), `array` (faster only when `maxNodeId * 8` bytes fit in RAM) |
 | `--languages` | profile default | Name languages to include, e.g. `en,de,fr` |
 | `--tile-format` | `mvt` | `mvt` or `mlt` |
 | `--tile-compression` | `gzip` | `gzip` or `none` |

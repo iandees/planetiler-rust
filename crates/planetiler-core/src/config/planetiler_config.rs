@@ -82,7 +82,7 @@ pub struct PlanetilerConfig {
 }
 
 const STORAGE_IDS: &str = "[ram, mmap, direct]";
-const NODE_MAP_TYPE_IDS: &str = "[noop, sortedtable, sparsearray, array]";
+const NODE_MAP_TYPE_IDS: &str = "[noop, compact, array]";
 const APPEND_FORMATS: &str = "[files, csv, tsv, proto, pbf, json]";
 
 fn to_u32(value: i32, name: &str) -> anyhow::Result<u32> {
@@ -223,8 +223,11 @@ impl PlanetilerConfig {
         )?;
         let node_map_type = arguments.get_string(
             "nodemap_type",
-            &format!("type of node location map, one of {NODE_MAP_TYPE_IDS}"),
-            "sparsearray",
+            &format!(
+                "type of node location map, one of {NODE_MAP_TYPE_IDS}; array is faster only with --nodemap-storage=ram on \
+                 machines with plenty of RAM"
+            ),
+            "compact",
         );
         let node_map_storage = arguments.get_string(
             "nodemap_storage",
@@ -546,7 +549,7 @@ mod tests {
         assert_eq!(PathBuf::from("data").join("tmp"), config.tmp_dir);
         assert_eq!(PathBuf::from("data").join("tile_weights.tsv.gz"), config.tile_weights);
         assert_eq!("mmap", config.node_map_storage);
-        assert_eq!("sparsearray", config.node_map_type);
+        assert_eq!("compact", config.node_map_type);
         assert_eq!(TileCompression::Gzip, config.tile_compression);
         assert_eq!(TileFormat::Mvt, config.tile_format);
         assert_eq!(1024 * 1024, config.tile_warning_size_bytes);
