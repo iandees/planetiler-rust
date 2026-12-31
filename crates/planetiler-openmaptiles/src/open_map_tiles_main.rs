@@ -43,17 +43,7 @@ pub fn create_profile(
 /// Configures a [`Planetiler`] runner like `OpenMapTilesMain.run` without running it (useful for tests and the CLI).
 pub fn configure(arguments: &Arguments) -> anyhow::Result<Planetiler> {
     let data_dir = Path::new("data");
-    let sources_dir = arguments.file("download_dir", "download directory", data_dir.join("sources"));
-    // use --area=... argument, AREA=... env var or area=... in config to set the region of the world to use
-    // will be ignored if osm_path or osm_url are set
-    let area = arguments.get_string(
-        "area",
-        "name of the extract to download if osm_url/osm_path not specified (i.e. 'monaco' 'rhode island' 'australia' or 'planet')",
-        "monaco",
-    );
-    let osm_file_name = osm_file_name(&area);
-    let osm_url =
-        if area.eq_ignore_ascii_case("planet") { "aws:latest".to_string() } else { format!("geofabrik:{area}") };
+    let sources_dir = arguments.file("download_dir", "where downloaded sources go", data_dir.join("sources"));
 
     let natural_earth_urls: Vec<String> =
         NATURAL_EARTH_TABLES.iter().map(|table| format!("https://naciscdn.org/naturalearth/{table}.zip")).collect();
@@ -97,23 +87,11 @@ pub fn configure(arguments: &Arguments) -> anyhow::Result<Planetiler> {
             // match natural earth sqlite attribute names/values
             ShapefileOptions::default().with_lowercase_attribute_names(true).with_empty_strings_as_null(true),
         )?
-        .add_osm_source_with_url(OSM_SOURCE, sources_dir.join(osm_file_name), Some(&osm_url))?
+        // use --area=... argument to set the region of the world to use if osm_path/osm_url are not set explicitly
+        .add_osm_source_for_area(OSM_SOURCE, sources_dir, "monaco")?
         // override with --mbtiles=... argument or MBTILES=... env var or mbtiles=... in a config file
         .set_output_with_argument("mbtiles", data_dir.join("output.mbtiles"))?;
     Ok(planetiler)
-}
-
-/// The file name for the extract of `area`, with every run of characters that aren't letters replaced by one `_`.
-fn osm_file_name(area: &str) -> String {
-    let mut name = String::new();
-    for c in area.chars() {
-        if c.is_ascii_alphabetic() {
-            name.push(c);
-        } else if !name.ends_with('_') {
-            name.push('_');
-        }
-    }
-    format!("{name}.osm.pbf")
 }
 
 /// `OpenMapTilesMain.run`.
@@ -126,15 +104,4 @@ pub fn run(arguments: &Arguments) -> anyhow::Result<()> {
 /// `OpenMapTilesMain.main`.
 pub fn main<S: AsRef<str>>(args: &[S]) -> anyhow::Result<()> {
     run(&Arguments::from_args_or_config_file(args)?)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_area_file_name() {
-        assert_eq!("rhode_island.osm.pbf", osm_file_name("rhode island"));
-        assert_eq!("monaco.osm.pbf", osm_file_name("monaco"));
-    }
 }
