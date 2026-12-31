@@ -578,7 +578,7 @@ reader.close();                            // drops node locations / relation in
   `8 * parse threads` parsed blocks can wait for the writer (a slow block at the head no longer stalls the reader),
   and mmap append stores write through a background I/O thread (`util::async_file_writer`).
   Profile panics in `preprocess_*`/`process_feature`/`finish` are caught and logged like Java exceptions.
-- Relation info (`HashMap<i64, Arc<dyn OsmRelationInfo>>`, last info per relation wins like Java), way->relation,
+- Relation info (`HashMap<i64, Box<[Arc<dyn OsmRelationInfo>]>>`, every info a relation returns is kept (upstream #1773)), way->relation,
   node->relation and relation->parent memberships (sorted `Vec<(i64, i64)>`, role id in the top 16 bits) and the roaring set of
   multipolygon way ids are built under a lock in pass 1 and frozen on first pass-2 read (`SealOnRead`).
 - Pass 2 features are `OsmSourceFeature` (one type, `OsmFeatureKind::{Node, Way, FullWay, SplitWay{unique_id},

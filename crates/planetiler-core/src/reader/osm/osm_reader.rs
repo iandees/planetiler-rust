@@ -113,7 +113,7 @@ fn lookup(pairs: &[(i64, i64)], key: i64) -> &[(i64, i64)] {
 /// Relation data collected in pass 1 (Java `relationInfo`, `wayToRelations`, `relationToParentRelations`, `roleIds`).
 #[derive(Default)]
 struct RelationState {
-    relation_info: HashMap<i64, Arc<dyn OsmRelationInfo>>,
+    relation_info: HashMap<i64, Box<[Arc<dyn OsmRelationInfo>]>>,
     role_ids: HashMap<Arc<str>, usize>,
     /// role strings by role ID (index 0 unused)
     roles: Vec<Arc<str>>,
@@ -166,6 +166,11 @@ impl RelationState {
         (&self.roles[role], encoded & NOT_ROLE_MASK)
     }
 
+    /// Everything [`Profile::preprocess_osm_relation`] returned for a relation.
+    fn relation_infos(&self, relation_id: i64) -> &[Arc<dyn OsmRelationInfo>] {
+        self.relation_info.get(&relation_id).map_or(&[], |infos| infos)
+    }
+
     fn parent_relations(&self, relation_id: i64) -> &[(i64, i64)] {
         lookup(&self.relation_to_parent_relations, relation_id)
     }
@@ -179,8 +184,8 @@ impl RelationState {
         for &(_, encoded) in memberships.iter() {
             // encoded ID uses the upper few bits of the long to encode the role
             let (role, relation_id) = self.decode_relation_membership(encoded);
-            if let Some(rel) = self.relation_info.get(&relation_id) {
-                rels.push(RelationMember::new(role.clone(), rel.clone()));
+            for info in self.relation_infos(relation_id) {
+                rels.push(RelationMember::new(role.clone(), info.clone()));
             }
             let parents = self.parent_relations(relation_id);
             if parents.is_empty() {
@@ -206,8 +211,8 @@ impl RelationState {
         if !visited.insert(relation_id) {
             return;
         }
-        if let Some(relation) = self.relation_info.get(&relation_id) {
-            out.push(RelationMember::with_path(role.clone(), relation.clone(), parent_relation_path.to_vec()));
+        for info in self.relation_infos(relation_id) {
+            out.push(RelationMember::with_path(role.clone(), info.clone(), parent_relation_path.to_vec()));
         }
         let parents = self.parent_relations(relation_id);
         if !parents.is_empty() {
@@ -329,10 +334,10 @@ impl<'a> Pass1Worker<'a> {
                         let Some(state) = guard.as_mut() else {
                             panic!("Cannot add relation info after pass 2 has started");
                         };
-                        for info in infos {
-                            inner.relation_info_sizes.fetch_add(info.estimate_memory_usage_bytes(), Ordering::Relaxed);
-                            state.relation_info.insert(relation.id, info);
-                        }
+                        let infos = infos.into_boxed_slice();
+                        let bytes: u64 = infos.iter().map(|i| 16 + i.estimate_memory_usage_bytes()).sum();
+                        inner.relation_info_sizes.fetch_add(bytes, Ordering::Relaxed);
+                        state.relation_info.insert(relation.id, infos);
                         for member in &relation.members {
                             match member.member_type {
                                 OsmElementType::Node => {
@@ -2341,6 +2346,52 @@ mod tests {
         assert_eq!(expected("node"), reader.process_node_pass2(node(2, 0.75, 0.75)).relation_info::<TestRelInfo>());
         let way = reader.process_way_pass2(way, &node_cache).unwrap();
         assert_eq!(expected("way"), way.relation_info::<TestRelInfo>());
+    }
+
+    #[test]
+    fn test_relation_with_several_infos() {
+        #[derive(Debug, PartialEq)]
+        struct NetworkInfo(i64);
+        impl OsmRelationInfo for NetworkInfo {
+            fn id(&self) -> i64 {
+                self.0
+            }
+        }
+        let reader = reader_with(rel_info_profile(|r| {
+            Some(vec![
+                Arc::new(TestRelInfo { id: r.id, name: "name" }) as Arc<dyn OsmRelationInfo>,
+                Arc::new(NetworkInfo(r.id)),
+            ])
+        }));
+        let node_cache = reader.new_node_location_provider();
+        let way = Way::with_tags(3, Tags::default(), vec![1, 2]);
+        let relation = rel(4, &[(OsmElementType::Way, 3, "way"), (OsmElementType::Node, 2, "node")]);
+        let parent = rel(5, &[(OsmElementType::Relation, 4, "child")]);
+        pass1(
+            &reader,
+            &[
+                Node::new(1, 0.0, 0.0).into(),
+                node(2, 0.75, 0.75).into(),
+                way.clone().into(),
+                relation.into(),
+                parent.into(),
+            ],
+        );
+        let node_feature = reader.process_node_pass2(node(2, 0.75, 0.75));
+        let way_feature = reader.process_way_pass2(way, &node_cache).unwrap();
+
+        let route = |id| Arc::new(TestRelInfo { id, name: "name" });
+        let network = |id| Arc::new(NetworkInfo(id));
+        assert_eq!(vec![RelationMember::new("node", route(4))], node_feature.relation_info::<TestRelInfo>());
+        assert_eq!(vec![RelationMember::new("node", network(4))], node_feature.relation_info::<NetworkInfo>());
+        assert_eq!(
+            vec![RelationMember::new("way", route(4)), RelationMember::with_path("child", route(5), vec![4])],
+            way_feature.relation_info_with_super::<TestRelInfo>(true)
+        );
+        assert_eq!(
+            vec![RelationMember::new("way", network(4)), RelationMember::with_path("child", network(5), vec![4])],
+            way_feature.relation_info_with_super::<NetworkInfo>(true)
+        );
     }
 
     fn same_info_reader() -> (OsmReader, Arc<TestRelInfo>) {
