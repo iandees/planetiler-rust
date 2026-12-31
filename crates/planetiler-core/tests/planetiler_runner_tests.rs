@@ -87,14 +87,17 @@ fn read_tiles(
 fn run_osm(args: &str) {
     let temp = tempfile::tempdir().unwrap();
     let temp_dir = temp.path();
-    let arg_parsed = Arguments::from_args(&split_args(args));
-    let original_osm = resource(&arg_parsed.get_string("osm-test-path", "osm-test-path", "monaco-latest.osm.pbf"));
+    let mut all_args = vec![format!("--tmpdir={}", temp_dir.join("data").display())];
+    all_args.extend(split_args(args));
+    // the test's own options are read from the same arguments, so that they don't count as unknown
+    let arguments = Arguments::from_args(&all_args);
+    let original_osm = resource(&arguments.get_string("osm-test-path", "osm-test-path", "monaco-latest.osm.pbf"));
     let temp_osm = temp_dir.join("monaco-temp.osm.pbf");
     std::fs::copy(original_osm, &temp_osm).unwrap();
     let compression =
         if args.contains("tile-compression=none") { TileCompression::None } else { TileCompression::Gzip };
     let tile_format = if args.contains("tile-format=mlt") { TileFormat::Mlt } else { TileFormat::Mvt };
-    let format = arg_parsed.get_string("output-format", "", "mbtiles");
+    let format = arguments.get_string("output-format", "", "mbtiles");
     let (output_path, output_uri) = if format == "files" {
         let p = temp_dir.join("output");
         let uri = format!("{}?format=files", p.display());
@@ -104,9 +107,7 @@ fn run_osm(args: &str) {
         (p.clone(), p.display().to_string())
     };
 
-    let mut all_args = vec![format!("--tmpdir={}", temp_dir.join("data").display())];
-    all_args.extend(split_args(args));
-    let mut planetiler = Planetiler::create(Arguments::from_args(&all_args)).unwrap();
+    let mut planetiler = Planetiler::create(arguments).unwrap();
     planetiler
         .set_profile(BuildingsAndPlaces)
         .add_osm_source("osm", &temp_osm)
@@ -471,10 +472,11 @@ fn test_planetiler_runner_shapefile() {
 fn run_geopackage(args: &str) {
     let temp = tempfile::tempdir().unwrap();
     let mbtiles = temp.path().join("output.mbtiles");
-    let input_file = Arguments::from_args(&split_args(args)).get_string("input-file", "", "geopackage.gpkg.zip");
     let mut all_args = split_args(args);
     all_args.push(tmpdir_arg(temp.path()));
-    let mut planetiler = Planetiler::create(Arguments::from_args(&all_args)).unwrap();
+    let arguments = Arguments::from_args(&all_args);
+    let input_file = arguments.get_string("input-file", "", "geopackage.gpkg.zip");
+    let mut planetiler = Planetiler::create(arguments).unwrap();
     planetiler
         .set_profile(FnProfile(|source, features| {
             let name = source.get_string("name");
@@ -808,7 +810,7 @@ fn test_partially_downloaded_inputs() {
     mark_as_partial_download(&resource("monaco-latest.osm.pbf"), &osm);
     let tmpdir = format!("--tmpdir={}", temp.path().join("data").display());
 
-    // parquet sources read the ranges a cached run fetched without --download
+    // parquet sources read the ranges a cached run fetched, without asking to download
     let mut planetiler = Planetiler::create(Arguments::from_args(std::slice::from_ref(&tmpdir))).unwrap();
     planetiler
         .set_profile(FnProfile(|_source, features| {
@@ -821,7 +823,7 @@ fn test_partially_downloaded_inputs() {
     planetiler.run().unwrap();
 
     // other sources can only be read complete
-    let mut planetiler = Planetiler::create(Arguments::from_args(&[tmpdir])).unwrap();
+    let mut planetiler = Planetiler::create(Arguments::from_args(&[tmpdir, "--download=false".to_string()])).unwrap();
     planetiler
         .set_profile(planetiler_core::profile::NullProfile)
         .add_osm_source_with_url("osm", &osm, Some("http://host/monaco.osm.pbf"))
@@ -829,7 +831,9 @@ fn test_partially_downloaded_inputs() {
         .set_output(temp.path().join("osm.mbtiles"))
         .unwrap();
     let error = planetiler.run().unwrap_err();
-    assert!(error.to_string().contains("only partially downloaded"), "{error:#}");
+    let message = error.to_string();
+    assert!(message.contains("only partially downloaded"), "{error:#}");
+    assert!(message.contains("Run without --download=false"), "{error:#}");
 }
 
 #[test]

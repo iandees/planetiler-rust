@@ -10,6 +10,7 @@ use crate::stats::process_info::{self, ThreadState};
 use crate::stats::process_time::ProcessTime;
 use crate::stats::timer::Timer;
 use crate::util::format;
+use crate::util::log_util::UNTIMED;
 
 /// Per-thread information recorded when a worker thread finishes during a stage.
 #[derive(Clone, Debug)]
@@ -32,10 +33,23 @@ impl Stage {
     }
 }
 
-#[derive(Default)]
 struct Inner {
+    created: Timer,
+    /// Stages at least this long get logged when they finish.
+    log_interval: Duration,
     timers: IndexMap<String, Stage>,
     current_stage: Option<Stage>,
+}
+
+impl Default for Inner {
+    fn default() -> Inner {
+        Inner {
+            created: Timer::start(),
+            log_interval: Duration::from_secs(10),
+            timers: IndexMap::new(),
+            current_stage: None,
+        }
+    }
 }
 
 /// Thread-safe collection of stage timers. Clones share the same registry.
@@ -64,9 +78,14 @@ impl Finishable {
     /// Stops the timer and logs how long the stage took, and CPU usage of each worker thread pool in the stage.
     pub fn stop(self) {
         self.timer.stop();
-        tracing::info!("Finished in {}", self.timer);
+        // shorter stages only get logged with --verbose, the summary at the end lists them all
+        if self.timer.elapsed().wall >= self.timers.inner.lock().log_interval {
+            tracing::info!("Finished in {}", self.timer);
+        } else {
+            tracing::debug!("Finished in {}", self.timer);
+        }
         for details in self.timers.get_stage_details(&self.name, true) {
-            tracing::info!("  {details}");
+            tracing::debug!("  {details}");
         }
         self.timers.inner.lock().current_stage = self.last.clone();
         match self.restore_log_stage {
@@ -86,19 +105,39 @@ impl Timers {
         Self::default()
     }
 
-    /// Log the time taken by each stage.
+    /// Sets how long a stage has to take to be logged when it finishes (the `loginterval` argument).
+    pub fn set_log_interval(&self, log_interval: Duration) {
+        self.inner.lock().log_interval = log_interval;
+    }
+
+    /// Log the total time and a table of the time taken by each stage.
     pub fn print_summary(&self) {
+        let total = self.inner.lock().created.elapsed();
+        tracing::info!(target: UNTIMED, "");
+        tracing::info!(target: UNTIMED, "Finished in {total}");
+        for line in self.stage_table() {
+            tracing::info!(target: UNTIMED, "{line}");
+        }
+    }
+
+    fn stage_table(&self) -> Vec<String> {
         let all = self.all();
-        let max_length = all.keys().map(|k| k.len()).max().unwrap_or(0);
+        let name_width = all.keys().map(|k| k.len()).max().unwrap_or(0).max("stage".len());
+        let row = |name: &str, time: &str, cpu: &str, cores: &str| {
+            format!("  {name:name_width$}  {time:>8}  {cpu:>8}  {cores:>9}").trim_end().to_string()
+        };
+        let mut result = vec![row("stage", "time", "cpu", "avg cores")];
         for (name, stage) in &all {
             let elapsed = stage.timer.elapsed();
-            tracing::info!("\t{} {elapsed}", format::pad_right(name, max_length));
-            if elapsed.wall > Duration::from_secs(1) {
-                for detail in self.get_stage_details(name, true) {
-                    tracing::info!("\t  {detail}");
-                }
-            }
+            // the average over a few milliseconds is noise
+            let cores = elapsed
+                .cpu
+                .filter(|_| elapsed.wall >= Duration::from_millis(50))
+                .map_or(String::new(), |cpu| format::decimal(cpu.as_secs_f64() / elapsed.wall.as_secs_f64()));
+            let cpu = elapsed.cpu.map_or("-".to_string(), format::duration);
+            result.push(row(name, &format::duration(elapsed.wall), &cpu, &cores));
         }
+        result
     }
 
     /// Returns lines describing CPU utilization of each worker thread pool that ran during stage `name`.
@@ -162,7 +201,6 @@ impl Timers {
         let last = inner.current_stage.replace(stage);
         drop(inner);
         if log_start {
-            tracing::info!("");
             tracing::info!("Starting...");
         }
         Finishable { name: name.to_string(), timer, last, timers: self.clone(), restore_log_stage: None }
@@ -208,6 +246,9 @@ mod tests {
         assert!(timers.all().get("task2").unwrap().timer.running());
         finish.stop();
         assert!(!timers.all().get("task2").unwrap().timer.running());
+        let table = timers.stage_table();
+        assert_eq!("  stage      time       cpu  avg cores", table[0]);
+        assert!(table[1].starts_with("  task2"), "{}", table[1]);
 
         timers.print_summary();
     }

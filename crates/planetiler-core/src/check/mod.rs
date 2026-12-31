@@ -76,10 +76,18 @@ pub fn main<S: AsRef<str>>(args: &[S]) -> anyhow::Result<i32> {
     let max_examples =
         arguments.get_integer("examples", "how many examples of each problem in each layer to print", 5)?.max(0);
     let config = PlanetilerConfig::from(&arguments)?;
+    crate::util::log_util::configure_verbosity(&arguments);
+    if arguments.help_requested() {
+        print!("Usage: check <archive> [options]\n\n{}", arguments.options_help());
+        return Ok(0);
+    }
     let [path] = paths.as_slice() else {
         anyhow::bail!("expected 1 archive to check, got {}. Usage: planetiler check <archive> [options]", paths.len());
     };
-    let result = check(&TileArchiveConfig::from(path)?, &config, max_examples as usize)?;
+    let input = TileArchiveConfig::from(path)?;
+    crate::archive::tile_archives::read_options(&input, &config)?;
+    arguments.fail_on_unknown_options()?;
+    let result = check(&input, &config, max_examples as usize)?;
     log_summary(&result);
     Ok(if result.ok() { 0 } else { 1 })
 }

@@ -214,20 +214,30 @@ pub fn log_result(result: &CompareResult, strict: bool) -> i32 {
 pub fn main<S: AsRef<str>>(args: &[S]) -> anyhow::Result<i32> {
     // the two archive paths are the arguments that aren't `--options`; options can come before or after them
     let (paths, options): (Vec<&str>, Vec<&str>) = args.iter().map(AsRef::as_ref).partition(|a| !a.starts_with('-'));
-    if paths.len() != 2 {
-        eprintln!("Usage: compare [options] {{path/to/archive1}} {{path/to/archive2}}");
-        return Ok(1);
-    }
-    let input1 = TileArchiveConfig::from(paths[0])?;
-    let input2 = TileArchiveConfig::from(paths[1])?;
+    let usage = "Usage: compare [options] {path/to/archive1} {path/to/archive2}";
     let arguments = crate::config::arguments::Arguments::from_args_or_config_file(&options)?;
+    crate::util::log_util::configure_verbosity(&arguments);
     let options = CompareOptions {
-        verbose: arguments.get_boolean("verbose", "log each tile diff and differing feature", false),
+        verbose: arguments.get_boolean("verbose|-v", "log each tile diff and differing feature", false),
         ignore_ids: arguments.get_boolean("ignore_ids", "don't compare feature IDs", false),
         examples: arguments.get_integer("examples", "example differing features to log per layer", 5)?.max(0) as usize,
     };
     let strict = arguments.get_boolean("strict", "set to false to only fail on tile diffs", true);
     let config = PlanetilerConfig::from(&arguments)?;
+    if arguments.help_requested() {
+        print!("{usage}\n\n{}", arguments.options_help());
+        return Ok(0);
+    }
+    if paths.len() != 2 {
+        eprintln!("{usage}");
+        return Ok(1);
+    }
+    let input1 = TileArchiveConfig::from(paths[0])?;
+    let input2 = TileArchiveConfig::from(paths[1])?;
+    for input in [&input1, &input2] {
+        crate::archive::tile_archives::read_options(input, &config)?;
+    }
+    arguments.fail_on_unknown_options()?;
     info!("archive 1: {}", input1.uri);
     info!("archive 2: {}", input2.uri);
     match compare(&input1, &input2, &config, &options) {

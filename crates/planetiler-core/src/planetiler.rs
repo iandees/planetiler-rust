@@ -78,9 +78,12 @@ use crate::stats::stats::StatsRef;
 use crate::stats::timers::Finishable;
 use crate::util::build_info::BuildInfo;
 use crate::util::downloader::{ByteRange, Download, Downloader};
+use indexmap::IndexMap;
+
+use crate::util::disk_space_advice::{self, Disk, DiskSpaceAdvice};
 use crate::util::file_utils::{self, DiskBacked};
 use crate::util::format;
-use crate::util::log_util;
+use crate::util::log_util::{self, RESULT, UNTIMED};
 use crate::util::overture_stac::OvertureStac;
 use crate::util::resource_usage::ResourceUsage;
 use crate::util::translations::{TranslationProvider, Translations};
@@ -379,6 +382,13 @@ pub struct Planetiler {
     output: Option<TileArchiveConfig>,
     overwrite: bool,
     ran: bool,
+    /// True if the arguments ask to download, rather than downloading by default.
+    explicit_download: bool,
+    offline: bool,
+    /// Printed at the end of a run.
+    acknowledgments: Option<String>,
+    /// True once every source has been read.
+    sources_read: bool,
     default_languages: Vec<String>,
     translations: Option<Arc<Translations>>,
     wikidata_provider: Arc<DeferredTranslationProvider>,
@@ -397,25 +407,34 @@ impl Planetiler {
         let stats = arguments.get_stats()?;
         let overall_timer = stats.start_stage_quietly("overall");
         let config = PlanetilerConfig::from(&arguments)?;
+        stats.timers().set_log_interval(config.log_interval);
         if let Some(color) = config.color {
             ansi_colors::set_use_colors(color);
         }
         let tmp_dir = config.tmp_dir.clone();
+        log_util::configure_verbosity(&arguments);
         let only_download_sources = arguments.get_boolean("only_download", "download source data then exit", false);
         let only_run_tests = arguments.file_opt("tests", "run test cases in a yaml then quit");
-        let download_mode = DownloadMode::parse(&arguments.get_string(
+        let explicit_download = only_download_sources || arguments.contains("download");
+        let requested_download_mode = DownloadMode::parse(&arguments.get_string(
             "download",
-            "download missing sources: false, cached (same as true), streaming or full",
-            "false",
+            "download missing sources: cached (same as true), streaming, full or false to stay offline",
+            "cached",
         ))?;
+        let offline = arguments.get_boolean("offline", "never download anything, same as --download=false", false);
+        let download_mode = if offline { DownloadMode::None } else { requested_download_mode };
         let download_sources = only_download_sources || download_mode.enabled();
         let refresh_sources = arguments.get_boolean(
             "refresh_sources",
             "download new version of source files if they have changed",
             false,
+        ) && !offline;
+        // only download tile weights when asked to download
+        let fetch_osm_tile_stats = arguments.get_boolean(
+            "download_osm_tile_weights",
+            "download OSM tile weights file",
+            download_sources && explicit_download,
         );
-        let fetch_osm_tile_stats =
-            arguments.get_boolean("download_osm_tile_weights", "download OSM tile weights file", download_sources);
         let node_db_path = arguments.file("temp_nodes", "temp node db location", tmp_dir.join("node.db"));
         let multipolygon_path =
             arguments.file("temp_multipolygons", "temp multipolygon db location", tmp_dir.join("multipolygon.db"));
@@ -460,6 +479,10 @@ impl Planetiler {
             output: None,
             overwrite: false,
             ran: false,
+            explicit_download,
+            offline,
+            acknowledgments: None,
+            sources_read: false,
             default_languages: DEFAULT_LANGUAGES.iter().map(|s| s.to_string()).collect(),
             translations: None,
             wikidata_provider: Arc::default(),
@@ -550,11 +573,7 @@ impl Planetiler {
         let can_fill_path = default_url_fills_path || !self.arguments.contains(&path_key);
         let path = self.get_path(name, "OSM input file", default_path, default_url.filter(|_| can_fill_path));
         if !can_fill_path && !self.arguments.contains(&format!("{name}_url")) && !path.exists() {
-            bail!(
-                "{} does not exist. Set --area or --{}-url (with --download) to download it",
-                path.display(),
-                name.replace('_', "-")
-            );
+            bail!("{} does not exist. Set --area or --{}-url to download it", path.display(), name.replace('_', "-"));
         }
         let input_file = OsmInputFile::new(&path, self.config.osm_lazy_reads);
         self.osm_input_file = Some(input_file.clone());
@@ -1035,8 +1054,16 @@ impl Planetiler {
             "Overture STAC catalog to find files in",
             crate::util::overture_stac::DEFAULT_CATALOG_URL,
         );
-        let mode = self.download_mode_for(name);
         let type_dir = download_dir.join(format!("theme={theme}")).join(format!("type={type_}"));
+        // Files on disk without the list of files from an earlier lookup are a mirror made with another tool, so read
+        // them as they are unless asked to download.
+        let mirrored = !type_dir.join("stac-lookup.json").exists()
+            && type_dir.is_dir()
+            && file_utils::walk_path_with_pattern(&type_dir, "*.parquet").is_ok_and(|files| !files.is_empty());
+        let asked_to_download =
+            self.explicit_download || refresh || self.arguments.contains(&format!("download_{name}"));
+        let requested_mode = self.download_mode_for(name);
+        let mode = if mirrored && !asked_to_download { DownloadMode::None } else { requested_mode };
         let local_path = {
             let type_dir = type_dir.clone();
             move |url: &str| type_dir.join(url.rsplit('/').next().unwrap_or(url))
@@ -1137,11 +1164,12 @@ impl Planetiler {
     }
 
     fn refresh_source(&self, name: &str) -> bool {
-        self.arguments.get_boolean(
+        let refresh = self.arguments.get_boolean(
             &format!("refresh_{name}"),
             &format!("Download new version of {name} if changed"),
             self.refresh_sources,
-        )
+        );
+        refresh && !self.offline
     }
 
     fn download_mode_for(&mut self, name: &str) -> DownloadMode {
@@ -1150,6 +1178,9 @@ impl Planetiler {
             &format!("how to download {name}: false, cached (same as true), streaming or full"),
             self.download_mode.name(),
         );
+        if self.offline {
+            return DownloadMode::None;
+        }
         // only_download is for running offline later, which needs whole files
         if self.only_download_sources {
             return DownloadMode::Full;
@@ -1165,15 +1196,13 @@ impl Planetiler {
         let path = self.arguments.file(&format!("{name}_path"), &format!("{name} {type_} path"), default_path);
         let refresh = self.refresh_source(name);
         let mode = self.download_mode_for(name);
-        let url = if mode.enabled() || refresh {
-            let (key, description) = (format!("{name}_url"), format!("{name} {type_} url"));
-            match default_url {
-                Some(default) => Some(self.arguments.get_string(&key, &description, default)),
-                None => self.arguments.get_string_opt(&key, &description),
-            }
-        } else {
-            None
+        // read even when nothing gets downloaded, so that setting it is never an unknown option
+        let (key, description) = (format!("{name}_url"), format!("{name} {type_} url"));
+        let url = match default_url {
+            Some(default) => Some(self.arguments.get_string(&key, &description, default)),
+            None => self.arguments.get_string_opt(&key, &description),
         };
+        let url = url.filter(|_| mode.enabled() || refresh);
         SourceArgs { name: name.to_string(), path, url, mode, refresh }
     }
 
@@ -1369,7 +1398,7 @@ impl Planetiler {
     /// add `output.mbtiles?arg=value` or add command-line argument `mbtiles_arg=value`.
     pub fn set_output(&mut self, default_output_uri: impl AsRef<Path>) -> anyhow::Result<&mut Self> {
         let default = default_output_uri.as_ref().to_string_lossy().to_string();
-        let uri = self.arguments.get_string("output", "output tile archive URI", &default);
+        let uri = self.arguments.get_string("output|-o", "output tile archive URI", &default);
         self.output = Some(TileArchiveConfig::from(&uri)?);
         Ok(self)
     }
@@ -1381,7 +1410,7 @@ impl Planetiler {
         fallback: impl AsRef<Path>,
     ) -> anyhow::Result<&mut Self> {
         let default = fallback.as_ref().to_string_lossy().to_string();
-        let uri = self.arguments.get_string(&format!("output|{argument}"), "output tile archive path", &default);
+        let uri = self.arguments.get_string(&format!("output|{argument}|-o"), "output tile archive path", &default);
         self.output = Some(TileArchiveConfig::from(&uri)?);
         Ok(self)
     }
@@ -1488,12 +1517,30 @@ impl Planetiler {
     /// Reads all elements from all sources that have been added, generates map features according to the profile,
     /// and writes the rendered tiles to the output archive.
     pub fn run(&mut self) -> anyhow::Result<()> {
+        self.run_stages().map_err(|error| {
+            let Some(output) = &self.output else { return error };
+            match self.disk_space_advice(output).explain_failure(&error, self.sources_read) {
+                Some(advice) => error.context(advice),
+                None => error,
+            }
+        })
+    }
+
+    fn run_stages(&mut self) -> anyhow::Result<()> {
         let show_version = self.arguments.get_boolean("version", "show version then exit", false);
         let build_info = BuildInfo::get();
-        tracing::info!("Planetiler build git hash: {}", build_info.githash.as_deref().unwrap_or("null"));
-        tracing::info!("Planetiler build version: {}", build_info.version.as_deref().unwrap_or("null"));
-        tracing::info!("Planetiler build timestamp: {}", build_info.build_time_string().as_deref().unwrap_or("null"));
+        let version = build_info.version.as_deref().unwrap_or("unknown");
+        tracing::debug!(
+            "Planetiler {version}, git {}, built {}, {} {}, {} threads, {} of memory",
+            build_info.githash.as_deref().unwrap_or("unknown"),
+            build_info.build_time_string().as_deref().unwrap_or("unknown"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            self.config.threads,
+            format::storage(process_info::get_max_memory_bytes(), false),
+        );
         if show_version {
+            tracing::info!("Planetiler {version}");
             return Ok(());
         }
         if !self.argument_errors.is_empty() {
@@ -1509,9 +1556,27 @@ impl Planetiler {
         }
         self.ran = true;
 
-        if self.arguments.get_boolean("help", "show arguments then exit", false) {
+        let help = self.arguments.help_requested();
+        let layer_stats_path = self.arguments.file(
+            "layer_stats",
+            "layer stats output path",
+            // default to <output file>.layerstats.tsv.gz
+            tile_size_stats::get_default_layerstats_path(
+                &output.get_local_path().unwrap_or_else(|| PathBuf::from("output")),
+            ),
+        );
+
+        // These get read while writing the output, so read them now for the check below.
+        tile_archives::read_options(&output, &self.config)?;
+        TileArchiveMetadata::from_profile(&*profile, &self.config);
+        if help {
+            print!("{}", self.arguments.options_help());
             return Ok(());
-        } else if let Some(tests) = &self.only_run_tests {
+        }
+        // before anything gets deleted or downloaded
+        self.arguments.fail_on_unknown_options()?;
+
+        if let Some(tests) = &self.only_run_tests {
             let success = java_profile_validator::validate(&*profile, tests, &self.config)?;
             if !success {
                 bail!("Profile tests in {} failed", tests.display());
@@ -1531,15 +1596,6 @@ impl Planetiler {
         } else if output.exists() {
             bail!("{} already exists, use the --force argument to overwrite or --append.", output.uri);
         }
-
-        let layer_stats_path = self.arguments.file(
-            "layer_stats",
-            "layer stats output path",
-            // default to <output file>.layerstats.tsv.gz
-            tile_size_stats::get_default_layerstats_path(
-                &output.get_local_path().unwrap_or_else(|| PathBuf::from("output")),
-            ),
-        );
 
         let config = self.config.clone();
         if config.tile_write_threads < 1 {
@@ -1574,29 +1630,31 @@ impl Planetiler {
             && source_info_path.exists();
         let reuse_existing_feature_db = config.reuse_feature_db && has_reusable_feature_db;
 
-        tracing::info!("Building {} profile into {} in these phases:", profile.name(), output.uri);
+        tracing::info!("Planetiler {version}, {} profile", profile.name());
+        tracing::info!("Building {}", output.uri);
+        tracing::debug!("Phases:");
         if !self.to_download.is_empty() {
             let mut ids: Vec<&str> = self.to_download.iter().map(|d| d.id.as_str()).collect();
             ids.dedup();
-            tracing::info!("  download: Download sources {ids:?}");
+            tracing::debug!("  download: Download sources {ids:?}");
         }
         if !self.only_download_sources && self.fetch_wikidata {
-            tracing::info!("  wikidata: Fetch translations from wikidata query service");
+            tracing::debug!("  wikidata: Fetch translations from wikidata query service");
         }
         if !self.only_download_sources && !self.only_fetch_wikidata {
             if reuse_existing_feature_db {
-                tracing::info!(
+                tracing::debug!(
                     "  reuse: Reusing existing feature DB at {} (skipping source reading stages)",
                     self.feature_db_path.display()
                 );
             } else {
                 for stage in &self.stages {
                     for details in &stage.details {
-                        tracing::info!("  {details}");
+                        tracing::debug!("  {details}");
                     }
                 }
             }
-            tracing::info!("  archive: Encode each tile and write to {}", output.uri);
+            tracing::debug!("  archive: Encode each tile and write to {}", output.uri);
         }
 
         if reuse_existing_feature_db {
@@ -1737,7 +1795,7 @@ impl Planetiler {
             feature_group =
                 Arc::into_inner(group).ok_or_else(|| anyhow!("feature group still in use after reading sources"))?;
 
-            tracing::info!("Deleting node.db to make room for output file");
+            tracing::debug!("Deleting node.db to make room for output file");
             profile.release();
             for input_path in &self.input_paths {
                 if input_path.free_after_reading {
@@ -1750,6 +1808,7 @@ impl Planetiler {
                 }
             }
 
+            self.sources_read = true;
             feature_group.prepare()?;
             if config.reuse_feature_db {
                 feature_group.save_string_encoders(&string_encoder_path)?;
@@ -1779,10 +1838,57 @@ impl Planetiler {
         if let Some(timer) = self.overall_timer.take() {
             timer.stop();
         }
-        tracing::info!("FINISHED!");
         self.stats.print_summary();
+        self.print_closing_lines(&output);
         self.stats.close();
         Ok(())
+    }
+
+    /// Credits, where to get help, and where the output went.
+    fn print_closing_lines(&self, output: &TileArchiveConfig) {
+        if let Some(acknowledgments) = &self.acknowledgments {
+            tracing::info!(target: UNTIMED, "\n{acknowledgments}");
+        }
+        tracing::info!(target: UNTIMED, "\nQuestions or issues: https://github.com/iandees/planetiler-rust");
+        tracing::info!(target: UNTIMED, "Support planetiler development: https://github.com/sponsors/onthegomap");
+        if let Some(path) = output.get_local_path() {
+            let size = if path.is_file() {
+                format!(" ({})", format::storage(file_utils::size_or_zero(&path), false))
+            } else {
+                String::new()
+            };
+            let view = if output.format == crate::archive::tile_archive_config::Format::Pmtiles {
+                ". View it on https://pmtiles.io"
+            } else {
+                ""
+            };
+            // shown with --quiet too
+            tracing::warn!(target: RESULT, "Wrote {}{size}{view}", path.display());
+        }
+    }
+
+    /// Sets the credits to print at the end of a run, for example for the data sources a profile uses.
+    pub fn set_acknowledgments(&mut self, acknowledgments: &str) -> &mut Self {
+        self.acknowledgments = Some(acknowledgments.to_string());
+        self
+    }
+
+    fn disk_space_advice(&self, output: &TileArchiveConfig) -> DiskSpaceAdvice {
+        DiskSpaceAdvice {
+            sources: self
+                .input_paths
+                .iter()
+                .map(|input| disk_space_advice::Source {
+                    id: input.id.clone(),
+                    path: input.path.clone(),
+                    free_after_reading: input.free_after_reading,
+                })
+                .collect(),
+            tmp_dir: self.tmp_dir.clone(),
+            output: output.get_local_path(),
+            compress_temp: self.config.compress_temp_storage,
+            disk_of: Disk::of,
+        }
     }
 
     fn check_disk_space(
@@ -1792,8 +1898,9 @@ impl Planetiler {
         output: &TileArchiveConfig,
     ) -> anyhow::Result<()> {
         let config = &self.config;
-        let read_phase = ResourceUsage::new("read phase disk");
-        let write_phase = ResourceUsage::new("write phase disk");
+        let advice = self.disk_space_advice(output);
+        let read_phase = ResourceUsage::new("reading the sources").how_to_free_disk(advice.read_phase_hint());
+        let write_phase = ResourceUsage::new("writing the output").how_to_free_disk(advice.write_phase_hint());
         let node_map_size = OsmReader::estimate_node_location_usage_str(
             &config.node_map_type,
             &config.node_map_storage,
@@ -1840,7 +1947,7 @@ impl Planetiler {
 
     fn check_memory(&self, profile: &Arc<dyn Profile>, osm_size: u64) -> anyhow::Result<()> {
         let config = &self.config;
-        let check = ResourceUsage::new("read phase");
+        let check = ResourceUsage::new("reading the sources");
         let node_map_usages = OsmReader::estimate_node_location_usage_str(
             &config.node_map_type,
             &config.node_map_storage,
@@ -1865,7 +1972,7 @@ impl Planetiler {
         // check off-heap memory if we can get it
         if let Some(extra_memory) = process_info::get_system_free_memory_bytes() {
             if extra_memory < memory_mapped_files {
-                tracing::warn!(
+                tracing::debug!(
                     "Planetiler will use ~{} memory-mapped files for node locations and multipolygon geometries but the OS only has {} available to cache pages, this may slow the import down. To speed up, run on a machine with more memory.",
                     format::storage(memory_mapped_files, false),
                     format::storage(extra_memory, false)
@@ -2119,23 +2226,48 @@ impl Planetiler {
         Ok(())
     }
 
+    /// Fails with every missing source at once, rather than one per run.
     fn ensure_input_files_exist(&self, profile: &Arc<dyn Profile>) -> anyhow::Result<()> {
         let queued: HashSet<&Path> = self.to_download.iter().map(|d| d.path.as_path()).collect();
+        let mut missing: IndexMap<&str, Vec<String>> = IndexMap::new();
         for input_path in &self.input_paths {
             // files that are about to be downloaded don't have to exist yet
             if !profile.cares_about_source(&input_path.id) || queued.contains(input_path.path.as_path()) {
                 continue;
             }
-            if !input_path.path.exists() {
-                bail!("{} does not exist. Run with --download to fetch it", input_path.path.display());
+            let problem = if !input_path.path.exists() {
+                "does not exist"
             } else if !input_path.reads_partial && CachedRangeFile::is_partial(&input_path.path) {
-                bail!(
-                    "{} is only partially downloaded. Run with --download to finish downloading it",
-                    input_path.path.display()
-                );
+                "is only partially downloaded"
+            } else {
+                continue;
+            };
+            missing.entry(&input_path.id).or_default().push(format!("{} {problem}", input_path.path.display()));
+        }
+        let files: usize = missing.values().map(Vec::len).sum();
+        if files == 0 {
+            return Ok(());
+        }
+        let mut lines = vec![];
+        for (id, problems) in &missing {
+            // don't fill the screen with every file of a source made of many of them
+            lines.extend(problems.iter().take(3).map(|problem| format!("{id}: {problem}")));
+            if problems.len() > 3 {
+                lines.push(format!("{id}: and {} more files", problems.len() - 3));
             }
         }
-        Ok(())
+        let hint = |them: &str| {
+            let flag = if self.offline { "--offline" } else { "--download=false" };
+            if self.download_mode.enabled() {
+                String::new()
+            } else {
+                format!("\nRun without {flag} to download {them}.")
+            }
+        };
+        if files == 1 {
+            bail!("{}{}", lines[0], hint("it"));
+        }
+        bail!("{files} source files are missing:\n  {}{}", lines.join("\n  "), hint("them"));
     }
 }
 
@@ -2220,7 +2352,7 @@ fn unzipped_sibling(path: &Path) -> PathBuf {
 
 fn log_unused(name: &str) {
     log_util::set_stage(name);
-    tracing::info!("Skipping since profile does not use it");
+    tracing::debug!("Skipping since profile does not use it");
     log_util::clear_stage();
 }
 

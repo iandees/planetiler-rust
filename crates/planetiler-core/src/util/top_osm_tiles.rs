@@ -143,6 +143,7 @@ fn run_main(
     today: NaiveDate,
     create: impl FnOnce(Downloader, StatsRef) -> TopOsmTiles,
 ) -> anyhow::Result<()> {
+    crate::util::log_util::configure_verbosity(arguments);
     let config = PlanetilerConfig::from(arguments)?;
     let downloader = Downloader::create(config);
     let stats = arguments.get_stats()?;
@@ -156,6 +157,12 @@ fn run_main(
         "number of threads to use for downloading/parsing",
         default_threads,
     )?;
+
+    if arguments.help_requested() {
+        print!("Usage: top-osm-tiles [options]\n\n{}", arguments.options_help());
+        return Ok(());
+    }
+    arguments.fail_on_unknown_options()?;
 
     let to_download = (0..days.max(0) as u64).map(|i| today - chrono::Days::new(i)).collect();
     create(downloader, stats)

@@ -91,14 +91,13 @@ pub fn configure(arguments: &Arguments) -> anyhow::Result<Planetiler> {
         .add_osm_source_for_area(OSM_SOURCE, sources_dir, "monaco")?
         // override with --mbtiles=... argument or MBTILES=... env var or mbtiles=... in a config file
         .set_output_with_argument("mbtiles", data_dir.join("output.mbtiles"))?;
+    planetiler.set_acknowledgments(ACKNOWLEDGMENTS);
     Ok(planetiler)
 }
 
 /// `OpenMapTilesMain.run`.
 pub fn run(arguments: &Arguments) -> anyhow::Result<()> {
-    configure(arguments)?.run()?;
-    tracing::info!("{ACKNOWLEDGMENTS}");
-    Ok(())
+    configure(arguments)?.run()
 }
 
 /// `OpenMapTilesMain.main`.

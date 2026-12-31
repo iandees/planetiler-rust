@@ -1,15 +1,22 @@
 //! Port of `util/AnsiColors.java`: utilities for styling terminal output.
 //!
-//! Colors are disabled when the `NO_COLOR` environment variable is set (<https://no-color.org/>) or after calling
-//! [`set_use_colors`] with `false`.
+//! Colors are on when stdout is a terminal or the `CI` environment variable is `true`, unless `NO_COLOR` is set
+//! (<https://no-color.org/>) or `TERM=dumb`. [`set_use_colors`] overrides that (the `color` argument).
 
+use std::io::IsTerminal;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static USE_COLORS: LazyLock<AtomicBool> = LazyLock::new(|| {
-    let no_color = std::env::var("NO_COLOR").ok();
-    AtomicBool::new(no_color.is_none_or(|v| v == "\0"))
+    let var = |name| std::env::var(name).ok();
+    AtomicBool::new(colors_by_default(std::io::stdout().is_terminal(), var("NO_COLOR"), var("TERM"), var("CI")))
 });
+
+fn colors_by_default(terminal: bool, no_color: Option<String>, term: Option<String>, ci: Option<String>) -> bool {
+    // tests of NO_COLOR set it to "\0" to mean unset, like Java's
+    let no_color = no_color.is_some_and(|v| !v.is_empty() && v != "\0");
+    !no_color && term.as_deref() != Some("dumb") && (terminal || ci.as_deref() == Some("true"))
+}
 
 const COLOR_RESET: &str = "\u{1b}[0m";
 const FG_RED: &str = "\u{1b}[31m";
@@ -63,4 +70,20 @@ pub fn red_bold(string: &str) -> String {
 
 pub fn green_bold(string: &str) -> String {
     color(&format!("{BOLD}{FG_GREEN}"), string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colors_only_for_people() {
+        let some = |s: &str| Some(s.to_string());
+        assert!(colors_by_default(true, None, None, None));
+        assert!(colors_by_default(false, None, None, some("true")));
+        assert!(colors_by_default(true, some(""), None, None));
+        assert!(!colors_by_default(false, None, None, None));
+        assert!(!colors_by_default(true, some("1"), None, None));
+        assert!(!colors_by_default(true, None, some("dumb"), None));
+    }
 }

@@ -93,6 +93,28 @@ impl LimitedResource {
         }
     }
 
+    /// How far a request may go over the limit before the check fails, since the estimates are rough: 15%, and at least
+    /// 1GiB of disk (output size estimates are often several times too high on extracts).
+    pub fn margin(&self, requested: u64) -> u64 {
+        let margin = requested / 100 * 15 + requested % 100 * 15 / 100;
+        if self.is_disk() { margin.max(1 << 30) } else { margin }
+    }
+
+    /// The sentence saying that `used_for` needs `requested` but only `limit` is there.
+    fn not_enough(&self, used_for: &str, requested: u64, limit: u64) -> String {
+        let requested = format::storage(requested, false);
+        let limit = format::storage(limit, false);
+        match self {
+            LimitedResource::Global { description, .. } => {
+                format!("Not enough {description} for {used_for}: needs about {requested}, {limit} available.")
+            }
+            LimitedResource::Disk { store, path } => {
+                let disk = store.as_ref().map_or_else(|| path.display().to_string(), |s| s.to_string());
+                format!("Not enough disk space on {disk} for {used_for}: needs about {requested}, {limit} free.")
+            }
+        }
+    }
+
     fn is_disk(&self) -> bool {
         matches!(self, LimitedResource::Disk { .. })
     }
@@ -100,7 +122,7 @@ impl LimitedResource {
 
 /// Total system memory available to this process (Java's `HEAP`, `DIRECT_MEMORY`, and `OFF_HEAP_MEMORY`).
 pub static MEMORY: std::sync::LazyLock<LimitedResource> = std::sync::LazyLock::new(|| {
-    LimitedResource::global("system memory", "run on a machine with more RAM", || {
+    LimitedResource::global("memory", "Run on a machine with more RAM.", || {
         Some(process_info::get_max_memory_bytes()).filter(|m| *m > 0)
     })
 });
@@ -127,12 +149,19 @@ pub enum StorageKind {
 pub struct ResourceUsage {
     usages: Mutex<Vec<Usage>>,
     description: String,
+    how_to_free_disk: Option<String>,
 }
 
 impl ResourceUsage {
     /// Creates a new resource checker for a part of execution described by `description`.
     pub fn new(description: &str) -> ResourceUsage {
-        ResourceUsage { usages: Mutex::new(Vec::new()), description: description.to_string() }
+        ResourceUsage { usages: Mutex::new(Vec::new()), description: description.to_string(), how_to_free_disk: None }
+    }
+
+    /// Sets what to do when a disk is too small, which goes after the message saying so.
+    pub fn how_to_free_disk(mut self, hint: String) -> ResourceUsage {
+        self.how_to_free_disk = Some(hint);
+        self
     }
 
     /// Returns the total amount of disk requested so far.
@@ -205,10 +234,11 @@ impl ResourceUsage {
         self
     }
 
-    /// Adds up all the resource requests and logs an error if any exceed the limit for that resource.
+    /// Adds up the resource requests and fails if any exceeds what is available by more than a small
+    /// [margin](LimitedResource::margin), since a run that might just fit should go ahead.
     ///
-    /// If `force` is false, returns an error when a limit is exceeded; otherwise just logs a warning. If `verbose`,
-    /// logs each resource request even if it is under the limit.
+    /// If `force` is true, the problems get logged as warnings instead. If `verbose`, logs each resource request even if
+    /// it is under the limit.
     pub fn check_against_limits(&self, force: bool, verbose: bool) -> anyhow::Result<()> {
         let usages = self.usages.lock().clone();
         let mut grouped: Vec<(LimitedResource, Vec<Usage>)> = Vec::new();
@@ -221,45 +251,46 @@ impl ResourceUsage {
         let mut issues = Vec::new();
         for (resource, usages) in grouped {
             let requested = usages.iter().map(|u| u.amount).sum::<i64>().max(0) as u64;
-            let requested_string = format::storage(requested, false);
             let Some(limit) = resource.limit() else {
-                tracing::warn!(
-                    "{requested_string} requested but unable to get limit for {}, may fail.",
+                tracing::debug!(
+                    "{} requested but unable to get limit for {}",
+                    format::storage(requested, false),
                     resource.description()
                 );
                 continue;
             };
-            let summary = format!(
-                "{requested_string} {} requested for {}, {} available",
-                resource.description(),
-                self.description,
-                format::storage(limit, false)
-            );
-            let fix = resource.how_to_fix().map_or(String::new(), |f| format!(" ({f})"));
-            if limit < requested {
-                tracing::warn!("❌️ {summary}{fix}");
-                for usage in &usages {
-                    tracing::warn!("   - {} used for {}", format::storage(usage.amount, false), usage.description);
+            let fails = requested > limit.saturating_add(resource.margin(requested));
+            if fails {
+                let fix = resource
+                    .how_to_fix()
+                    .map(str::to_string)
+                    .or_else(|| self.how_to_free_disk.clone().filter(|_| resource.is_disk()));
+                let mut issue = resource.not_enough(&self.description, requested, limit);
+                if let Some(fix) = fix {
+                    issue.push(' ');
+                    issue.push_str(&fix);
                 }
-                issues.push(summary);
-            } else if (limit as f64) < requested as f64 * 1.1 {
-                tracing::info!("⚠️️ {summary}{fix}");
+                issues.push(issue);
+            }
+            if verbose || fails {
+                tracing::debug!(
+                    "{} {} {} requested for {}, {} available",
+                    if fails { "❌️" } else { "✓" },
+                    format::storage(requested, false),
+                    resource.description(),
+                    self.description,
+                    format::storage(limit, false)
+                );
                 for usage in &usages {
-                    tracing::info!("   - {} used for {}", format::storage(usage.amount, false), usage.description);
-                }
-            } else if verbose {
-                tracing::debug!("✓ {summary}");
-                for usage in &usages {
-                    tracing::debug!(" - {} used for {}", format::storage(usage.amount, false), usage.description);
+                    tracing::debug!("   - {} used for {}", format::storage(usage.amount, false), usage.description);
                 }
             }
         }
         if !force && !issues.is_empty() {
-            anyhow::bail!(
-                "Insufficient resources for {}, use the --force argument to continue anyway:\n{}",
-                self.description,
-                issues.join("\n")
-            );
+            anyhow::bail!("{}\nUse --force to continue anyway.", issues.join("\n"));
+        }
+        for issue in issues {
+            tracing::warn!("{issue} Continuing anyway because of --force.");
         }
         Ok(())
     }
@@ -280,10 +311,13 @@ mod tests {
         let check = ResourceUsage::new("testing it out");
         check.add(resource.clone(), 9, "description");
         check.check_against_limits(false, false).unwrap();
+        // within the 15% margin
         check.add(resource.clone(), 2, "more");
+        check.check_against_limits(false, false).unwrap();
+        check.add(resource.clone(), 4, "too much");
         assert!(check.check_against_limits(false, false).is_err());
         check.check_against_limits(true, false).unwrap();
-        assert_eq!(11, check.get(&[&resource]));
+        assert_eq!(15, check.get(&[&resource]));
     }
 
     #[test]
@@ -291,7 +325,7 @@ mod tests {
         let check = ResourceUsage::new("testing it out");
         check.add_memory(process_info::get_max_memory_bytes() - 1, "test");
         check.check_against_limits(false, false).unwrap();
-        check.add_memory(2, "more");
+        check.add_memory(process_info::get_max_memory_bytes() / 2, "more");
         assert!(check.check_against_limits(false, false).is_err());
         check.check_against_limits(true, false).unwrap();
     }

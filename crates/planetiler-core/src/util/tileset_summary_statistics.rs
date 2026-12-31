@@ -691,16 +691,16 @@ mod tests {
             tile_stats.summary().get_layer("b").biggest_tiles()
         );
         assert_eq!(
-            "1. 2/3/1 (19) 2.5/33.25663/135 (b:57)
-2. 2/3/2 (18) 2.5/-33.25663/135 (b:54)
-3. 2/3/3 (17) 2.5/-75.78219/135 (b:51)
-4. 2/2/0 (16) 2.5/75.78219/45 (b:48)
-5. 2/2/1 (15) 2.5/33.25663/45 (b:45)
-6. 2/2/2 (14) 2.5/-33.25663/45 (b:42)
-7. 2/2/3 (13) 2.5/-75.78219/45 (b:39)
-8. 2/1/0 (12) 2.5/75.78219/-45 (b:36)
-9. 2/1/1 (11) 2.5/33.25663/-45 (b:33)
-10. 2/1/2 (10) 2.5/-33.25663/-45 (b:30)",
+            "1. 2/3/1 (19B) 2.5/33.25663/135 (b:57B)
+2. 2/3/2 (18B) 2.5/-33.25663/135 (b:54B)
+3. 2/3/3 (17B) 2.5/-75.78219/135 (b:51B)
+4. 2/2/0 (16B) 2.5/75.78219/45 (b:48B)
+5. 2/2/1 (15B) 2.5/33.25663/45 (b:45B)
+6. 2/2/2 (14B) 2.5/-33.25663/45 (b:42B)
+7. 2/2/3 (13B) 2.5/-75.78219/45 (b:39B)
+8. 2/1/0 (12B) 2.5/75.78219/-45 (b:36B)
+9. 2/1/1 (11B) 2.5/33.25663/-45 (b:33B)
+10. 2/1/2 (10B) 2.5/-33.25663/-45 (b:30B)",
             tile_stats.summary().get().format_biggest_tiles("{z}/{lat}/{lon}")
         );
     }
@@ -756,11 +756,11 @@ mod tests {
 
     #[test]
     fn storage_format() {
-        assert_eq!("999", format::storage(999.0, false));
-        assert_eq!("1.2k", format::storage(1234.0, false));
-        assert_eq!("12k", format::storage(12345.0, false));
-        assert_eq!("<1", format::storage(0.5, false));
-        assert_eq!("  2M", format::storage(2_000_000.0, true));
+        assert_eq!("999B", format::storage(999.0, false));
+        assert_eq!("1.2kB", format::storage(1234.0, false));
+        assert_eq!("12kB", format::storage(12345.0, false));
+        assert_eq!("<1B", format::storage(0.5, false));
+        assert_eq!("  2MB", format::storage(2_000_000.0, true));
         assert_eq!("1,234,567", format::integer(1_234_567));
     }
 

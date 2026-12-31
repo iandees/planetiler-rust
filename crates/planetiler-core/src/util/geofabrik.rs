@@ -7,9 +7,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use anyhow::bail;
+use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer};
 
 use crate::util::downloader::Downloader;
+use crate::util::edit_distance;
 
 const INDEX_URL: &str = "https://download.geofabrik.de/index-v1-nogeom.json";
 
@@ -129,7 +131,29 @@ pub fn search_index_for_download_url(search_query: &str, index: &IndexJson) -> a
             return Ok(only.urls["pbf"].clone());
         }
     }
-    bail!("No matches for '{search_query}'")
+    let closest = closest_id(search_query, index).map_or(".".to_string(), |id| format!(", did you mean {id}?"));
+    bail!(
+        "No area named '{search_query}'{closest} See https://download.geofabrik.de for all the names, or use a local \
+         file with --osm-path"
+    )
+}
+
+/// Returns the id of the area whose name or id is closest to `search_query`, for typos.
+fn closest_id(search_query: &str, index: &IndexJson) -> Option<String> {
+    // names and the last part of ids like "us/massachusetts", so a typo of the short name still matches
+    let mut ids_by_name: IndexMap<String, &str> = IndexMap::new();
+    for feature in &index.features {
+        let properties = &feature.properties;
+        if properties.urls.contains_key("pbf") {
+            let id = properties.id.as_str();
+            let short = id.rsplit('/').next().unwrap_or(id);
+            for name in [id.to_string(), short.to_string(), properties.name.to_lowercase()] {
+                ids_by_name.entry(name).or_insert(id);
+            }
+        }
+    }
+    let query = search_query.trim().to_lowercase();
+    edit_distance::closest(&query, ids_by_name.keys().map(String::as_str)).map(|name| ids_by_name[name].to_string())
 }
 
 #[cfg(test)]
@@ -262,5 +286,11 @@ mod tests {
     #[test]
     fn ambiguous() {
         assert!(search_index_for_download_url("georgia", &index()).is_err());
+    }
+
+    #[test]
+    fn suggests_a_close_name() {
+        let error = search_index_for_download_url("afganistan", &index()).unwrap_err().to_string();
+        assert!(error.starts_with("No area named 'afganistan', did you mean afghanistan?"), "{error}");
     }
 }
