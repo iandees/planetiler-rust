@@ -407,10 +407,11 @@ for tile in tiles {
 ```
 `TileFeatures` is `Send + 'static` (holds an `Arc` of shared state), so it can be handed to encoder threads.
 
-**Sorted runs (upstream #1754).** There is no sort stage: each writing thread stages features, sorts them and
+**Sorted runs (upstream #1754, #1755).** There is no sort stage: each writing thread stages features, sorts them and
 stores a run (`collection::sorted_runs`), and every archive encoder thread merges the part of each run that holds its
 tile range. Differences from Java: keys and lengths are little-endian, `--compress_temp` uses lz4 per span, run files
-are mapped as soon as they are written, and writers are closed by ownership instead of `openForReading()` closing stragglers.
+are mapped as soon as they are written, a repeated value is detected by comparing bytes with the previous one (Java
+compares array identity), and writers are closed by ownership instead of `openForReading()` closing stragglers.
 `--write_threads`, `--mmap_temp` and `--sort_max_readers` only log a deprecation warning. `--feature_read_threads`
 stays because this port also uses it to decode simple sources.
 

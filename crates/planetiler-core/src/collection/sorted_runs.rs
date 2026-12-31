@@ -1,4 +1,4 @@
-//! Port of `collection/SortedRuns.java` and `collection/StagedFeatures.java` (upstream #1754): features sorted
+//! Port of `collection/SortedRuns.java` and `collection/StagedFeatures.java` (upstream #1754, #1755): features sorted
 //! by key (unsigned) then value bytes, stored as sorted runs that readers merge one tile range at a time.
 //!
 //! Each writing thread stages the features it gets in memory, and once they reach `max_run_bytes` (or the writer is
@@ -77,8 +77,17 @@ struct Staged {
 
 impl Staged {
     fn add(&mut self, key: i64, value: &[u8]) -> anyhow::Result<()> {
-        let offset = u32::try_from(self.values.len()).context("too many staged feature bytes")?;
-        self.values.extend_from_slice(value);
+        // consecutive features often have the same value (ocean fills in every tile), so only store it once
+        let repeat =
+            self.entries.last().filter(|e| e.len as usize == value.len() && self.value(e) == value).map(|e| e.offset);
+        let offset = match repeat {
+            Some(offset) => offset,
+            None => {
+                let offset = u32::try_from(self.values.len()).context("too many staged feature bytes")?;
+                self.values.extend_from_slice(value);
+                offset
+            }
+        };
         let len = u32::try_from(value.len()).context("feature too large")?;
         self.entries.push(Entry { key: key as u64, offset, len });
         Ok(())
@@ -97,7 +106,11 @@ impl Staged {
     fn sort(&mut self) {
         let values = &self.values;
         let value = |e: &Entry| &values[e.offset as usize..e.offset as usize + e.len as usize];
-        self.entries.sort_unstable_by(|a, b| a.key.cmp(&b.key).then_with(|| value(a).cmp(value(b))));
+        self.entries.sort_unstable_by(|a, b| {
+            a.key.cmp(&b.key).then_with(|| {
+                if a.offset == b.offset && a.len == b.len { std::cmp::Ordering::Equal } else { value(a).cmp(value(b)) }
+            })
+        });
     }
 
     fn clear(&mut self) {
@@ -726,6 +739,21 @@ mod tests {
             let in_tile: Vec<_> = expected.iter().filter(|f| tile_of(f.key as u64) == 500).cloned().collect();
             assert_eq!(in_tile, runs.iterator(500, 501).collect::<Vec<_>>());
         }
+    }
+
+    #[test]
+    fn stages_repeated_values_once() {
+        let mut staged = Staged::default();
+        for key in [3, 1, 2] {
+            staged.add(key, b"fill").unwrap();
+        }
+        staged.add(0, b"other").unwrap();
+        staged.add(0, b"a").unwrap();
+        assert_eq!(10, staged.values.len());
+        staged.sort();
+        let sorted: Vec<(u64, &[u8])> = staged.entries.iter().map(|e| (e.key, staged.value(e))).collect();
+        let fill: &[u8] = b"fill";
+        assert_eq!(vec![(0, b"a".as_slice()), (0, b"other"), (1, fill), (2, fill), (3, fill)], sorted);
     }
 
     #[test]
