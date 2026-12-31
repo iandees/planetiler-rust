@@ -90,8 +90,19 @@ pub trait Profile: Send + Sync {
     /// or to remove a layer entirely from the output.
     ///
     /// Many threads invoke this concurrently. The default implementation leaves features unaltered.
+    ///
+    /// Skipped for a tile that has the same input features as the previous tile on the same zoom level (like large
+    /// ocean areas), which reuses that output. If the output depends on `_tile_coord` (for example to clip it to a
+    /// shape), also override [`Profile::post_process_every_tile`] to return true.
     fn post_process_tile_features(&self, _tile_coord: TileCoord, _layers: &mut LayerFeatures) -> GeometryResult<()> {
         Ok(())
+    }
+
+    /// Returns true if [`Profile::post_process_tile_features`] may return different output for two tiles with the
+    /// same input features, depending on where each tile is, so every tile has to be post-processed instead of reusing
+    /// the previous tile's output when their input features are the same.
+    fn post_process_every_tile(&self) -> bool {
+        false
     }
 
     /// The name of the generated tileset to put into the archive metadata. Defaults to the type name.
@@ -195,6 +206,9 @@ impl<P: Profile + ?Sized> Profile for Arc<P> {
         items: &mut Vec<vector_tile::Feature>,
     ) -> GeometryResult<()> {
         (**self).post_process_layer_features(layer, zoom, items)
+    }
+    fn post_process_every_tile(&self) -> bool {
+        (**self).post_process_every_tile()
     }
     fn post_process_tile_features(&self, tile_coord: TileCoord, layers: &mut LayerFeatures) -> GeometryResult<()> {
         (**self).post_process_tile_features(tile_coord, layers)

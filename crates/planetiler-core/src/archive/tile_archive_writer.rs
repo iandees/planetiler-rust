@@ -468,7 +468,7 @@ impl<'a> ArchiveWriter<'a> {
         for tile_features in tiles {
             self.features_processed.inc_by(tile_features.num_features_processed() as i64);
             let coord = tile_features.tile_coord();
-            let bytes = if tile_features.has_same_contents(last) {
+            let bytes = if tile_features.produces_same_output_as(last) {
                 self.memoized_tiles.inc();
                 state.last_result.map(|i| result[i].tile_data.clone())
             } else {

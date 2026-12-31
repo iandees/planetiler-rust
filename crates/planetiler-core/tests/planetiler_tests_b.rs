@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use geo::Relate;
 use geo_types::Geometry;
 use planetiler_core::feature_collector::{self, FeatureCollector};
+use planetiler_core::forwarding_profile::{ForwardingProfile, tile_post_processor_fn};
 use planetiler_core::geo::geo_utils::{self, get_world_lat, get_world_lon, get_world_x, get_world_y};
 use planetiler_core::geo::simplify_method::SimplifyMethod;
 use planetiler_core::geo::test_utils::*;
@@ -1076,4 +1077,30 @@ fn test_bound_filters_fill() {
     let z8tiles = 1 << 8;
     assert!(!poly_result_z8.tiles.contains_key(&TileCoord::of_xyz(z8tiles * 3 / 4, z8tiles * 5 / 8, 8)));
     assert!(poly_result_z8.tiles.contains_key(&TileCoord::of_xyz(z8tiles * 3 / 4, z8tiles * 7 / 8, 8)));
+}
+
+#[test]
+fn test_tile_post_processor_runs_on_tiles_with_same_contents() {
+    let mut profile = ForwardingProfile::new();
+    profile.register_feature_fn(|_, features| {
+        features.polygon("water").set_zoom_range(0, 6).set_attr("kind", "ocean");
+    });
+    // a tile post-processor whose output depends on the tile coordinate, not only on the features in the tile
+    profile.register_handler(tile_post_processor_fn(|tile_coord, layers| {
+        if tile_coord.x % 2 == 1 {
+            layers.clear();
+        }
+        Ok(())
+    }));
+
+    let results = run_with_reader_features_profile(
+        &[("threads", "1"), ("maxzoom", "6")],
+        vec![new_reader_feature(rectangle(-40.0, 40.0), tags! {})],
+        profile,
+    )
+    .unwrap();
+
+    assert!(!results.tiles.is_empty());
+    let odd: Vec<_> = results.tiles.keys().filter(|t| t.x % 2 == 1).collect();
+    assert_eq!(Vec::<&TileCoord>::new(), odd);
 }

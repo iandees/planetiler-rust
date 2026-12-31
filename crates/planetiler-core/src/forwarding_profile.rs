@@ -406,6 +406,11 @@ impl Profile for ForwardingProfile {
         Ok(())
     }
 
+    fn post_process_every_tile(&self) -> bool {
+        // TilePostProcessor handlers get the tile coordinate, so assume any of them may depend on it.
+        !self.tile_post_processors.is_empty()
+    }
+
     fn post_process_tile_features(&self, tile_coord: TileCoord, layers: &mut LayerFeatures) -> GeometryResult<()> {
         for h in &self.tile_post_processors {
             // TODO catch failures to isolate from other tile postprocessors?
