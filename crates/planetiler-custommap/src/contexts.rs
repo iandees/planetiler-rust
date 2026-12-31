@@ -5,6 +5,8 @@
 //! so that all global variables from a parent context are also available to its child context:
 //!
 //! - [`Root`]: argument values (`args.*`) and the [`PlanetilerConfig`], long-lived and shared.
+//! - [`ContextKind::ProcessRelation`]: adds `relation.*` variables when matching an OSM relation membership against
+//!   an `__in_relation__` filter (this one has no feature variables).
 //! - [`ContextKind::ProcessFeature`]: adds `feature.*` variables for the input feature being processed.
 //! - [`ContextKind::FeaturePostMatch`]: adds `match_key` / `match_value` after a feature matched.
 //! - [`ContextKind::FeatureAttribute`]: adds `value` once an attribute value has been computed.
@@ -13,28 +15,33 @@
 //! struct of borrowed references) tagged with a [`ContextKind`].
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, LazyLock};
 
 use cel::common::value::Val;
 use indexmap::IndexMap;
+use parking_lot::Mutex;
 use planetiler_core::config::arguments::Arguments;
 use planetiler_core::config::planetiler_config::PlanetilerConfig;
 use planetiler_core::expression::data_type::DataType;
 use planetiler_core::expression::expression::ExpressionInput;
 use planetiler_core::geo::with_geometry::WithGeometry;
 use planetiler_core::reader::osm::osm_element::{Info, OsmElement, OsmElementType, Way};
-use planetiler_core::reader::source_feature::SourceFeature;
+use planetiler_core::reader::source_feature::{SourceFeature, SourceFeatureExt};
 use planetiler_core::reader::with_geometry_type::WithGeometryType;
 use planetiler_core::reader::with_tags::WithTags;
 use planetiler_core::value::{Tags, Value};
+use regex::Regex;
 use tracing::error;
 
 use crate::config_expression_parser;
 use crate::expression::ParseException;
 use crate::expression::script_environment::ScriptEnvironment;
 use crate::expression::stdlib::value_to_static_val;
+use crate::in_relation::{InRelation, MatchedRelation, ROLE_KEY};
+use crate::relation_tag_usage::RelationTagUsage;
 use crate::tag_value_producer::TagValueProducer;
 use crate::type_conversion::OutType;
 
@@ -55,6 +62,22 @@ pub const FEATURE_GEOMETRY: &str = "feature";
 pub const MATCH_KEY: &str = "match_key";
 pub const MATCH_VALUE: &str = "match_value";
 pub const VALUE: &str = "value";
+/// The relations of the feature that matched its `__in_relation__` filters.
+pub const FEATURE_RELATIONS: &str = "feature.relations";
+pub const RELATION_TAGS: &str = "relation.tags";
+pub const RELATION_ID: &str = "relation.id";
+pub const RELATION_ROLE: &str = "relation.role";
+
+/// Variables added by [`ContextKind::ProcessRelation`].
+pub const RELATION_VARIABLES: &[&str] = &[RELATION_TAGS, RELATION_ID, RELATION_ROLE];
+
+// A text match can only find too many uses (like one inside a string), which just keeps extra relations in pass 1.
+static USES_ROLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\brelation\s*\.\s*role\b").expect("valid regex"));
+
+/// Returns true if `script` might read the member's role, which pass 1 does not know yet.
+pub(crate) fn uses_relation_role(script: &str) -> bool {
+    USES_ROLE.is_match(script)
+}
 
 /// Variables added by [`ContextKind::ProcessFeature`].
 pub const PROCESS_FEATURE_VARIABLES: &[&str] = &[
@@ -84,6 +107,7 @@ pub const ATTRIBUTE_VARIABLES: &[&str] = &[VALUE];
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ContextKind {
     Root,
+    ProcessRelation,
     ProcessFeature,
     FeaturePostMatch,
     FeatureAttribute,
@@ -92,7 +116,8 @@ pub enum ContextKind {
 impl ContextKind {
     /// Returns true if `name` is a variable added by this kind or one of its parents (excluding root `args`).
     pub fn has_feature_variable(&self, name: &str) -> bool {
-        (*self >= ContextKind::ProcessFeature && PROCESS_FEATURE_VARIABLES.contains(&name))
+        (*self == ContextKind::ProcessRelation && RELATION_VARIABLES.contains(&name))
+            || (*self >= ContextKind::ProcessFeature && PROCESS_FEATURE_VARIABLES.contains(&name))
             || (*self >= ContextKind::FeaturePostMatch && POST_MATCH_VARIABLES.contains(&name))
             || (*self >= ContextKind::FeatureAttribute && ATTRIBUTE_VARIABLES.contains(&name))
     }
@@ -114,6 +139,9 @@ pub(crate) struct RootInner {
     pub(crate) args_binding: Box<dyn Val>,
     /// Root variable declarations: `args` and `args.<name>`.
     declarations: HashSet<String>,
+    /// The `__in_relation__` filters parsed so far, so pass 1 knows which relations to keep for pass 2.
+    in_relation_filters: Mutex<Vec<InRelation>>,
+    relation_tag_usage: Mutex<RelationTagUsage>,
 }
 
 impl fmt::Debug for Root {
@@ -196,6 +224,8 @@ impl Root {
             arg_bindings,
             args_binding,
             declarations,
+            in_relation_filters: Mutex::default(),
+            relation_tag_usage: Mutex::default(),
         })))
     }
 
@@ -231,6 +261,45 @@ impl Root {
         self.0.declarations.contains(name)
     }
 
+    /// Returns every `__in_relation__` filter parsed from expressions that use this root context.
+    pub fn in_relation_filters(&self) -> Vec<InRelation> {
+        self.0.in_relation_filters.lock().clone()
+    }
+
+    /// Records `filter`, returning the filter to use in its place (an equal one parsed earlier, if there is one).
+    pub(crate) fn add_in_relation_filter(&self, filter: InRelation) -> InRelation {
+        let mut filters = self.0.in_relation_filters.lock();
+        if let Some(existing) = filters.iter().find(|f| **f == filter) {
+            return existing.clone();
+        }
+        self.0.relation_tag_usage.lock().add_filter(&filter);
+        filters.push(filter.clone());
+        filter
+    }
+
+    pub(crate) fn add_relation_script(&self, script: &str, environment: &ScriptEnvironment) {
+        self.0.relation_tag_usage.lock().add_script(script, environment);
+    }
+
+    /// Moves the filters and relation tag usage out of this context, which the profile takes over once it has parsed
+    /// every expression (the filters refer back to this context, so keeping them here would leak it).
+    pub(crate) fn take_relation_filters(&self) -> (Vec<InRelation>, RelationTagUsage) {
+        (
+            std::mem::take(&mut *self.0.in_relation_filters.lock()),
+            std::mem::take(&mut *self.0.relation_tag_usage.lock()),
+        )
+    }
+
+    /// Returns the context for matching a membership in relation `id` with `role` against an `__in_relation__` filter,
+    /// or a relation without a member when `role` is `None`.
+    pub fn create_relation_context<'a>(&'a self, id: i64, tags: &'a Tags, role: Option<&'a str>) -> ScriptContext<'a> {
+        ScriptContext {
+            kind: ContextKind::ProcessRelation,
+            relation: Some(RelationRef { id, tags, role }),
+            ..self.as_context()
+        }
+    }
+
     /// The script environment of this root context (Java `description()`).
     pub fn description(&self) -> ScriptEnvironment {
         ScriptEnvironment::new(ContextKind::Root, self.clone())
@@ -260,6 +329,8 @@ impl Root {
             tvp: TagValueProducer::empty(),
             match_keys: &[],
             value: None,
+            relation: None,
+            in_relation_filters: &[],
         }
     }
 
@@ -281,6 +352,8 @@ impl Root {
             tvp,
             match_keys: &[],
             value: None,
+            relation: None,
+            in_relation_filters: &[],
         }
     }
 }
@@ -510,6 +583,14 @@ impl<'a> FeatureRef<'a> {
     }
 }
 
+/// The relation (and member role) of a [`ContextKind::ProcessRelation`] context.
+#[derive(Clone, Copy, Debug)]
+pub struct RelationRef<'a> {
+    pub id: i64,
+    pub tags: &'a Tags,
+    pub role: Option<&'a str>,
+}
+
 /// The runtime environment of an executing expression: the root context, plus (depending on [`ContextKind`]) the
 /// input feature, the keys that caused it to match, and an attribute value.
 #[derive(Clone, Copy)]
@@ -520,6 +601,9 @@ pub struct ScriptContext<'a> {
     tvp: &'a TagValueProducer,
     match_keys: &'a [Arc<str>],
     value: Option<&'a Value>,
+    relation: Option<RelationRef<'a>>,
+    /// The filters that `feature.relations` lists memberships for.
+    in_relation_filters: &'a [InRelation],
 }
 
 impl fmt::Debug for ScriptContext<'_> {
@@ -529,6 +613,7 @@ impl fmt::Debug for ScriptContext<'_> {
             .field("feature", &self.feature)
             .field("match_keys", &self.match_keys)
             .field("value", &self.value)
+            .field("relation", &self.relation)
             .finish()
     }
 }
@@ -557,6 +642,41 @@ impl<'a> ScriptContext<'a> {
     /// The attribute value for a [`ContextKind::FeatureAttribute`] context.
     pub fn value(&self) -> Option<&'a Value> {
         self.value
+    }
+
+    /// The relation of a [`ContextKind::ProcessRelation`] context.
+    pub fn relation(&self) -> Option<RelationRef<'a>> {
+        self.relation
+    }
+
+    /// Returns a copy of this context where `feature.relations` lists memberships matching `filters`.
+    pub fn with_in_relation_filters<'b>(&self, filters: &'b [InRelation]) -> ScriptContext<'b>
+    where
+        'a: 'b,
+    {
+        ScriptContext { in_relation_filters: filters, ..*self }
+    }
+
+    /// `feature.relations`: the feature's memberships in relations that match one of the `__in_relation__` filters from
+    /// its `include_when`, each with `id`, `role` and `tags`, ordered by relation ID.
+    pub fn feature_relations(&self) -> Value {
+        let feature = self.feature.and_then(|f| f.source_feature());
+        let Some(feature) = feature.filter(|_| !self.in_relation_filters.is_empty()) else {
+            return Value::list(Vec::new());
+        };
+        let relations = feature
+            .relation_info::<MatchedRelation>()
+            .into_iter()
+            .filter(|member| self.in_relation_filters.iter().any(|filter| filter.accepts(member, self.root)))
+            .map(|member| {
+                let mut result = Tags::default();
+                result.insert("id".into(), Value::Int(member.relation.id));
+                result.insert("role".into(), Value::str(member.role()));
+                result.insert("tags".into(), Value::Map(member.relation.tags.clone()));
+                Value::map(result)
+            })
+            .collect::<Vec<_>>();
+        Value::list(relations)
     }
 
     pub fn argument(&self, key: &str) -> Option<&'a Value> {
@@ -593,6 +713,17 @@ impl<'a> ScriptContext<'a> {
         }
         if name == "args" {
             return Value::map(self.root.argument_values().iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+        }
+        if let Some(relation) = self.relation {
+            return match name {
+                RELATION_TAGS => Value::map(relation.tags.clone()),
+                RELATION_ID => Value::Int(relation.id),
+                RELATION_ROLE => relation.role.map_or(Value::Null, Value::str),
+                _ => Value::Null,
+            };
+        }
+        if name == FEATURE_RELATIONS && self.kind >= ContextKind::FeaturePostMatch {
+            return self.feature_relations();
         }
         if !self.kind.has_feature_variable(name) {
             return Value::Null;
@@ -661,11 +792,35 @@ fn shorten<'b>(context: &'b ScriptContext<'static>) -> &'b ScriptContext<'b> {
     context
 }
 
+impl ScriptContext<'_> {
+    /// The role to use in place of the `role` tag in a relation context.
+    fn role_tag(&self, key: &str) -> Option<Option<Value>> {
+        let relation = self.relation?;
+        (key == ROLE_KEY).then(|| relation.role.map(Value::str))
+    }
+}
+
 impl WithTags for ScriptContext<'_> {
     fn tags(&self) -> &Tags {
-        match &self.feature {
-            Some(f) => f.tags(),
-            None => &EMPTY_TAGS,
+        match (&self.relation, &self.feature) {
+            (Some(r), _) => r.tags,
+            (None, Some(f)) => f.tags(),
+            (None, None) => &EMPTY_TAGS,
+        }
+    }
+
+    fn get_tag_nested(&self, key: &str) -> Option<Cow<'_, Value>> {
+        match self.role_tag(key) {
+            Some(role) => role.map(Cow::Owned),
+            // the default implementation (dotted keys) applied to the tag map
+            None => self.tags().get_tag_nested(key),
+        }
+    }
+
+    fn has_tag(&self, key: &str) -> bool {
+        match self.role_tag(key) {
+            Some(role) => role.is_some(),
+            None => self.tags().has_tag(key),
         }
     }
 }

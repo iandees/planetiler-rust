@@ -23,12 +23,14 @@ use crate::feature_collector::{self, RangeWithTags};
 use crate::geo::geometry_type::GeometryType;
 use crate::geo::wkt;
 use crate::profile::Profile;
+use crate::reader::osm::osm_element::Relation;
+use crate::reader::osm::osm_relation_info::{OsmRelationInfo, RelationMember};
 use crate::reader::simple_feature::SimpleFeature;
 use crate::stats::stats;
 use crate::util::ansi_colors;
 use crate::util::file_watcher::FileWatcher;
 use crate::util::format;
-use crate::validator::schema_specification::{Example, OutputFeature, SchemaSpecification};
+use crate::validator::schema_specification::{Example, InputRelation, OutputFeature, SchemaSpecification};
 use crate::value::{Tags, Value};
 
 /// Result of comparing the output vector tile features of one example to what was expected.
@@ -231,6 +233,22 @@ fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
+/// Returns the memberships the profile would give a feature in `relations` after preprocessing them.
+fn relation_memberships(
+    profile: &dyn Profile,
+    relations: &[InputRelation],
+) -> Vec<RelationMember<dyn OsmRelationInfo>> {
+    let mut result = Vec::new();
+    for (i, relation) in relations.iter().enumerate() {
+        let id = relation.id.unwrap_or(i as i64 + 1);
+        let tags: Tags = relation.tags.iter().map(|(k, v)| (k.clone(), Value::str(v))).collect();
+        for info in profile.preprocess_osm_relation(&Relation::with_tags(id, tags, Vec::new())).unwrap_or_default() {
+            result.push(RelationMember::new(relation.role.as_str(), info));
+        }
+    }
+    result
+}
+
 fn validate_example(
     profile: &dyn Profile,
     example: &Example,
@@ -241,7 +259,12 @@ fn validate_example(
     let expected_features = &example.output;
     let geometry = parse_geometry(&input.geometry)?;
     let tags: Tags = input.tags.iter().map(|(k, v)| (k.clone(), Value::str(v))).collect();
-    let feature = SimpleFeature::create(geometry, tags, input.source.clone(), None::<String>, 0);
+    let feature = if input.relations.is_empty() {
+        SimpleFeature::create(geometry, tags, input.source.clone(), None::<String>, 0)
+    } else {
+        let relations = relation_memberships(profile, &input.relations);
+        SimpleFeature::create_fake_osm_feature(geometry, tags, input.source.clone(), None::<String>, 0, relations, None)
+    };
     let mut collector = factory.get(&feature);
     profile.process_feature(&feature, &mut collector);
 
@@ -493,6 +516,79 @@ examples:
         fn validate_paths(&mut self, _paths_to_watch: &mut BTreeSet<PathBuf>) -> Option<ValidationResult> {
             Some(validate(self.profile, &self.spec, &PlanetilerConfig::defaults()))
         }
+    }
+
+    use crate::reader::source_feature::SourceFeatureExt;
+
+    #[derive(Debug)]
+    struct Route {
+        id: i64,
+        reference: String,
+    }
+
+    impl OsmRelationInfo for Route {
+        fn id(&self) -> i64 {
+            self.id
+        }
+    }
+
+    struct RouteStops;
+
+    impl Profile for RouteStops {
+        fn preprocess_osm_relation(&self, relation: &Relation) -> Option<Vec<Arc<dyn OsmRelationInfo>>> {
+            let is_bus = relation.tags.get("route").and_then(Value::as_str) == Some("bus");
+            let reference = relation.tags.get("ref")?.to_string();
+            is_bus.then(|| vec![Arc::new(Route { id: relation.id, reference }) as Arc<dyn OsmRelationInfo>])
+        }
+
+        fn process_feature(&self, source_feature: &dyn SourceFeature, features: &mut FeatureCollector<'_>) {
+            for member in source_feature.relation_info::<Route>() {
+                features
+                    .point("stops")
+                    .set_attr("ref", member.relation.reference.as_str())
+                    .set_attr("relation_id", member.relation.id)
+                    .set_attr("role", member.role());
+            }
+        }
+    }
+
+    #[test]
+    fn test_example_input_in_relations() {
+        let (result, output) = validate_both(
+            &RouteStops,
+            r#"
+examples:
+- name: stop in a bus route and a train route
+  input:
+    source: osm
+    geometry: point
+    relations:
+    - role: stop
+      tags:
+        route: bus
+        ref: 1
+    - id: 5
+      tags:
+        route: train
+        ref: RE1
+    - id: 7
+      tags:
+        route: bus
+        ref: 2
+  output:
+  - layer: stops
+    tags:
+      ref: '1'
+      relation_id: 1
+      role: stop
+  - layer: stops
+    tags:
+      ref: '2'
+      relation_id: 7
+      role: ''
+"#,
+        );
+        assert!(result.ok(), "{output}");
     }
 
     /// Validates `spec` and also returns what the CLI would have printed.

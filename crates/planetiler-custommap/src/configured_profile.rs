@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use planetiler_core::expression::expression::{Expression, match_type, or};
 use planetiler_core::expression::multi_expression::{Index, MultiExpression, entry};
@@ -10,7 +11,8 @@ use planetiler_core::feature_collector::FeatureCollector;
 use planetiler_core::feature_merge;
 use planetiler_core::geo::geometry_exception::GeometryResult;
 use planetiler_core::profile::Profile;
-use planetiler_core::reader::osm::osm_element::Way;
+use planetiler_core::reader::osm::osm_element::{Relation, Way};
+use planetiler_core::reader::osm::osm_relation_info::OsmRelationInfo;
 use planetiler_core::reader::source_feature::SourceFeature;
 use planetiler_core::value::Value;
 use planetiler_core::vector_tile;
@@ -20,6 +22,8 @@ use crate::configschema::{FeatureLayer, SchemaConfig};
 use crate::configured_feature::ConfiguredFeature;
 use crate::contexts::{FeatureRef, Root};
 use crate::expression::ParseException;
+use crate::in_relation::{InRelation, MatchedRelation};
+use crate::relation_tag_usage::RelationTagUsage;
 use crate::source::Source;
 use crate::tag_value_producer::TagValueProducer;
 use crate::type_conversion::OutType;
@@ -38,6 +42,8 @@ pub struct ConfiguredProfile {
     tag_value_producer: TagValueProducer,
     root_context: Root,
     split_features_at_ways: Option<Expression>,
+    in_relation_filters: Option<Index<InRelation>>,
+    relation_tag_usage: RelationTagUsage,
 }
 
 impl std::fmt::Debug for ConfiguredProfile {
@@ -70,11 +76,20 @@ impl ConfiguredProfile {
             }
         }
         let feature_layer_matcher = MultiExpression::of(entries).index();
+        let (in_relation_filters, relation_tag_usage) = root_context.take_relation_filters();
+        let in_relation_filters = (!in_relation_filters.is_empty()).then(|| {
+            MultiExpression::of(
+                in_relation_filters.into_iter().map(|f| entry(f.clone(), f.relation_test().clone())).collect(),
+            )
+            .index()
+        });
         let split_features_at_ways = if split_at_intersection_tests.is_empty() {
             None
         } else {
             Some(
                 or(split_at_intersection_tests)
+                    // ways get split in pass 1, before relation memberships are known
+                    .ignore(&|e| matches!(e, Expression::Custom(c) if c.as_any().is::<InRelation>()))
                     .replace_matching(
                         &|e| matches!(e, Expression::MatchSource(_) | Expression::MatchSourceLayer(_)),
                         &Expression::TRUE,
@@ -92,6 +107,8 @@ impl ConfiguredProfile {
             tag_value_producer,
             root_context,
             split_features_at_ways,
+            in_relation_filters,
+            relation_tag_usage,
         })
     }
 
@@ -137,6 +154,18 @@ impl Profile for ConfiguredProfile {
             let post_match = context.create_post_match_context(&matched.keys);
             self.features[*matched.result].process_feature(&post_match, features);
         }
+    }
+
+    fn preprocess_osm_relation(&self, relation: &Relation) -> Option<Vec<Arc<dyn OsmRelationInfo>>> {
+        let index = self.in_relation_filters.as_ref()?;
+        let context = self.root_context.create_relation_context(relation.id, &relation.tags, None);
+        let filters: Box<[InRelation]> =
+            index.get_matches_with_triggers(&context).into_iter().map(|m| m.result.clone()).collect();
+        if filters.is_empty() {
+            return None;
+        }
+        let tags = Arc::new(self.relation_tag_usage.keep_used(&relation.tags));
+        Some(vec![Arc::new(MatchedRelation { id: relation.id, tags, filters })])
     }
 
     fn post_process_layer_features(

@@ -1,6 +1,7 @@
 //! Port of `ConfiguredFeatureTest.java`.
 
 use std::any::Any;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -14,7 +15,8 @@ use planetiler_core::geo::geometry_type::GeometryType;
 use planetiler_core::geo::test_utils::{new_line_string, new_point, new_polygon, rectangle};
 use planetiler_core::geo::with_geometry::{GeometryCache, WithGeometry};
 use planetiler_core::profile::Profile;
-use planetiler_core::reader::osm::osm_element::{Info, OsmElement, Way};
+use planetiler_core::reader::osm::osm_element::{Info, OsmElement, Relation, Way};
+use planetiler_core::reader::osm::osm_relation_info::RelationMember;
 use planetiler_core::reader::simple_feature::SimpleFeature;
 use planetiler_core::reader::source_feature::{SourceFeature, SourceFeatureBase};
 use planetiler_core::reader::with_geometry_type::WithGeometryType;
@@ -24,6 +26,7 @@ use planetiler_core::{impl_source_feature_traits, tags, vector_tile};
 use planetiler_custommap::configschema::{DataSourceType, MergeLineStrings, MergePolygons, PostProcess, SchemaConfig};
 use planetiler_custommap::configured_profile::ConfiguredProfile;
 use planetiler_custommap::contexts::build_root_context;
+use planetiler_custommap::in_relation::MatchedRelation;
 use planetiler_custommap::source::Source;
 
 fn resource(dir: &str, file: &str) -> PathBuf {
@@ -1530,5 +1533,375 @@ fn test_sort_key() {
             |f| assert_eq!(output, f.get_sort_key(), "{input}"),
             1,
         );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// __in_relation__
+// ---------------------------------------------------------------------------------------------------------------
+
+struct Membership {
+    id: i64,
+    role: &'static str,
+    tags: Tags,
+}
+
+fn rel(id: i64, role: &'static str, tags: Tags) -> Membership {
+    Membership { id, role, tags }
+}
+
+/// Processes an input with `memberships` and returns a `(layer, min zoom, attributes)` per output feature.
+fn process_with_relations(
+    layers: &str,
+    geometry: Geometry<f64>,
+    tags: Tags,
+    memberships: &[Membership],
+) -> Vec<(String, u32, Tags)> {
+    let mut harness = Harness::new();
+    let profile = harness.load_config(&format!("{OSM_SOURCE}{layers}"));
+    // Runs each relation through pass 1 like OsmReader does, so only the relations the profile keeps are visible.
+    let mut relations = Vec::new();
+    for membership in memberships {
+        let relation = Relation::with_tags(membership.id, membership.tags.clone(), Vec::new());
+        for info in profile.preprocess_osm_relation(&relation).unwrap_or_default() {
+            relations.push(RelationMember::new(membership.role, info));
+        }
+    }
+    let feature =
+        SimpleFeature::create_fake_osm_feature(geometry, tags, "osm", None::<&str>, 1, relations, Some(osm_info()));
+    let factory = Factory::new(harness.config.clone(), in_memory());
+    let mut features = factory.get(&feature);
+    profile.process_feature(&feature, &mut features);
+    features
+        .iter()
+        .map(|f| {
+            let attrs = f.get_attrs_at_zoom(14).iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            (f.get_layer().to_string(), f.get_min_zoom(), attrs)
+        })
+        .collect()
+}
+
+fn attrs_by_layer(
+    layers: &str,
+    geometry: Geometry<f64>,
+    tags: Tags,
+    memberships: &[Membership],
+) -> BTreeMap<String, Tags> {
+    process_with_relations(layers, geometry, tags, memberships).into_iter().map(|(l, _, a)| (l, a)).collect()
+}
+
+fn expect(layers: &[(&str, Tags)]) -> BTreeMap<String, Tags> {
+    layers.iter().map(|(l, a)| (l.to_string(), a.clone())).collect()
+}
+
+fn line() -> Geometry<f64> {
+    new_line_string(&[0.0, 0.0, 1.0, 1.0]).into()
+}
+
+fn point() -> Geometry<f64> {
+    new_point(0.0, 0.0).into()
+}
+
+#[test]
+fn test_in_relation_route_segments() {
+    let layers = r#"layers:
+- id: rail
+  features:
+  - source: osm
+    geometry: line
+    include_when:
+      __all__:
+        railway: rail
+        __in_relation__:
+          route: [train, railway]
+    attributes:
+    - key: routes
+      value: '${ feature.relations.map(r, has(r.tags.name), r.tags.name).join(";") }'
+"#;
+    let rail = || tags! {"railway" => "rail"};
+    let actual = attrs_by_layer(
+        layers,
+        line(),
+        rail(),
+        &[
+            rel(1, "", tags! {"route" => "train", "name" => "RE1"}),
+            rel(2, "", tags! {"route" => "railway", "name" => "RB23"}),
+            rel(3, "", tags! {"route" => "bus", "name" => "Bus 1"}),
+            rel(4, "", tags! {"route" => "train"}),
+        ],
+    );
+    assert_eq!(expect(&[("rail", tags! {"routes" => "RE1;RB23"})]), actual);
+    assert_eq!(
+        expect(&[("rail", tags! {})]),
+        attrs_by_layer(layers, line(), rail(), &[rel(4, "", tags! {"route" => "train"})])
+    );
+    assert_eq!(expect(&[]), attrs_by_layer(layers, line(), rail(), &[]));
+    let route = [rel(1, "", tags! {"route" => "train", "name" => "RE1"})];
+    assert_eq!(expect(&[]), attrs_by_layer(layers, line(), tags! {"highway" => "primary"}, &route));
+}
+
+#[test]
+fn test_in_relation_stops_by_role() {
+    let layers = r#"layers:
+- id: stops
+  features:
+  - source: osm
+    geometry: point
+    include_when:
+      __in_relation__:
+        route: bus
+        role: [stop, stop_entry_only]
+    attributes:
+    - key: stops
+      value: '${ feature.relations.map(r, has(r.tags.ref), r.tags.ref + ":" + r.role).join(";") }'
+"#;
+    let actual = attrs_by_layer(
+        layers,
+        point(),
+        tags! {},
+        &[
+            rel(1, "stop", tags! {"route" => "bus", "ref" => "1"}),
+            rel(2, "platform", tags! {"route" => "bus", "ref" => "2"}),
+            rel(4, "stop", tags! {"route" => "bus"}),
+            rel(5, "stop_entry_only", tags! {"route" => "bus", "ref" => "5"}),
+        ],
+    );
+    assert_eq!(expect(&[("stops", tags! {"stops" => "1:stop;5:stop_entry_only"})]), actual);
+    assert_eq!(
+        expect(&[]),
+        attrs_by_layer(
+            layers,
+            point(),
+            tags! {},
+            &[
+                rel(1, "platform", tags! {"route" => "bus", "ref" => "1"}),
+                rel(3, "stop", tags! {"route" => "train", "ref" => "RE1"}),
+            ],
+        )
+    );
+}
+
+#[test]
+fn test_in_relation_scripts() {
+    let layers = r#"layers:
+- id: in_both
+  features:
+  - source: osm
+    geometry: line
+    include_when:
+      __all__:
+      - __in_relation__: '${ relation.id == 1 }'
+      - __in_relation__: '${ relation.id == 2 }'
+    attributes:
+    - key: ids
+      value: '${ feature.relations.map(r, string(r.id)).join(";") }'
+- id: national
+  features:
+  - source: osm
+    geometry: line
+    include_when:
+      __in_relation__: '${ relation.tags.network in ["icn", "ncn"] }'
+- id: stops
+  features:
+  - source: osm
+    geometry: line
+    include_when:
+      __in_relation__:
+        route: bus
+        __all__: [ '${ relation.role == "stop" }' ]
+"#;
+    let run = |memberships: &[Membership]| attrs_by_layer(layers, line(), tags! {}, memberships);
+    assert_eq!(
+        expect(&[("in_both", tags! {"ids" => "1;2"})]),
+        run(&[rel(1, "", tags! {}), rel(2, "", tags! {}), rel(3, "", tags! {})])
+    );
+    assert_eq!(expect(&[]), run(&[rel(2, "", tags! {}), rel(3, "", tags! {})]));
+    assert_eq!(expect(&[("national", tags! {})]), run(&[rel(1, "", tags! {"network" => "ncn"})]));
+    assert_eq!(expect(&[("stops", tags! {})]), run(&[rel(4, "stop", tags! {"route" => "bus"})]));
+    assert_eq!(expect(&[]), run(&[rel(4, "platform", tags! {"route" => "bus"})]));
+}
+
+#[test]
+fn test_in_relation_with_any_and_not() {
+    let layers = r#"layers:
+- id: rail
+  features:
+  - source: osm
+    geometry: line
+    include_when:
+      __any__:
+        railway: rail
+        __in_relation__:
+          route: train
+    exclude_when:
+      __in_relation__:
+        route: train
+        state: disused
+    attributes:
+    - key: in_route
+      value: '${ size(feature.relations) > 0 }'
+- id: transit_stops
+  features:
+  - source: osm
+    geometry: line
+    include_when:
+      __in_relation__:
+        __any__:
+        - { route: bus, role: stop }
+        - { route: train, role: platform }
+"#;
+    let rail = || tags! {"railway" => "rail"};
+    let run = |tags: Tags, memberships: &[Membership]| attrs_by_layer(layers, line(), tags, memberships);
+    assert_eq!(expect(&[("rail", tags! {"in_route" => false})]), run(rail(), &[]));
+    assert_eq!(
+        expect(&[("rail", tags! {"in_route" => true})]),
+        run(tags! {}, &[rel(1, "", tags! {"route" => "train"})])
+    );
+    assert_eq!(expect(&[]), run(rail(), &[rel(1, "", tags! {"route" => "train", "state" => "disused"})]));
+    // the role and the route have to come from the same relation
+    assert_eq!(
+        expect(&[("rail", tags! {"in_route" => true})]),
+        run(tags! {}, &[rel(1, "stop", tags! {"route" => "train"}), rel(2, "platform", tags! {"route" => "bus"})])
+    );
+    assert_eq!(expect(&[("transit_stops", tags! {})]), run(tags! {}, &[rel(2, "stop", tags! {"route" => "bus"})]));
+}
+
+#[test]
+fn test_in_relation_in_attributes_and_min_zoom() {
+    let layers = r#"layers:
+- id: boundaries
+  features:
+  - source: osm
+    geometry: line
+    min_zoom:
+      default_value: 8
+      overrides:
+        2:
+          __in_relation__:
+            admin_level: 2
+    include_when:
+      boundary: administrative
+    attributes:
+    - key: disputed
+      value: true
+      include_when:
+        __in_relation__:
+          boundary: disputed
+      else: false
+"#;
+    let tags = || tags! {"boundary" => "administrative"};
+    let features = process_with_relations(
+        layers,
+        line(),
+        tags(),
+        &[
+            rel(1, "", tags! {"boundary" => "administrative", "admin_level" => "2"}),
+            rel(2, "", tags! {"boundary" => "disputed"}),
+        ],
+    );
+    assert_eq!(vec![("boundaries".to_string(), 2, tags! {"disputed" => true})], features);
+    let features = process_with_relations(layers, line(), tags(), &[]);
+    assert_eq!(vec![("boundaries".to_string(), 8, tags! {"disputed" => false})], features);
+}
+
+fn matched_tags(profile: &ConfiguredProfile, relation: &Relation) -> Tags {
+    let infos = profile.preprocess_osm_relation(relation).expect("matched");
+    (*infos[0].downcast_ref::<MatchedRelation>().expect("matched relation").tags).clone()
+}
+
+#[test]
+fn test_in_relation_pass1() {
+    let profile = Harness::new().load_config(&format!(
+        "{OSM_SOURCE}layers:
+- id: stops
+  features:
+  - source: osm
+    geometry: split_line
+    include_when:
+      __in_relation__:
+        route: bus
+        role: stop
+"
+    ));
+    let bus = Relation::with_tags(1, tags! {"route" => "bus"}, Vec::new());
+
+    // pass 1 keeps relations before member roles are known
+    let infos = profile.preprocess_osm_relation(&bus).unwrap();
+    assert_eq!(1, infos.len());
+    assert_eq!(1, infos[0].downcast_ref::<MatchedRelation>().unwrap().filters.len());
+    let train = Relation::with_tags(2, tags! {"route" => "train"}, Vec::new());
+    assert!(profile.preprocess_osm_relation(&train).is_none());
+    let without_filter = Harness::new().load_config(&format!(
+        "{OSM_SOURCE}layers:
+- id: stops
+  features:
+  - source: osm
+    geometry: line
+    include_when:
+      route: bus
+"
+    ));
+    assert!(without_filter.preprocess_osm_relation(&bus).is_none());
+    // ways get split in pass 1, before relation memberships are known
+    assert!(profile.split_osm_way_at_intersections(&Way::with_tags(3, tags! {}, vec![1, 2])));
+}
+
+#[test]
+fn test_feature_relations_needs_in_relation() {
+    let config = format!(
+        "{OSM_SOURCE}layers:
+- id: boundaries
+  features:
+  - source: osm
+    geometry: line
+    include_when:
+      boundary: administrative
+    attributes:
+    - key: admin_level
+      value: '${{ min(feature.relations.map(r, int(r.tags.admin_level))) }}'
+"
+    );
+    let schema = SchemaConfig::load_str(&config).unwrap();
+    let root = build_root_context(&Arguments::of(), schema.args()).unwrap();
+    let error = ConfiguredProfile::new(schema, root).unwrap_err().to_string();
+    assert!(error.starts_with("feature.relations needs an __in_relation__"), "{error}");
+}
+
+#[test]
+fn test_in_relation_pass1_keeps_tags_that_are_read() {
+    let layers = |extra: &str| {
+        format!(
+            "{OSM_SOURCE}layers:
+- id: routes
+  features:
+  - source: osm
+    geometry: line
+    include_when:
+      __in_relation__:
+        route: bus
+        __any__:
+        - '${{ relation.tags.network == \"local\" }}'
+        - role: main
+    attributes:
+    - key: refs
+      value: '${{ feature.relations.map(r, has(r.tags.ref), r.tags.ref).join(\";\") }}'
+    - {extra}
+"
+        )
+    };
+    let tags = tags! {"route" => "bus", "network" => "local", "ref" => "1", "name" => "Bus 1", "operator" => "x"};
+    let bus = Relation::with_tags(1, tags.clone(), Vec::new());
+
+    // the feature's own name tag doesn't need the relation's
+    let kept = matched_tags(&Harness::new().load_config(&layers("key: name")), &bus);
+    for key in ["route", "network", "ref"] {
+        assert_eq!(tags.get(key), kept.get(key), "{key}");
+    }
+    assert!(!kept.contains_key("operator"), "{kept:?}");
+
+    // a dynamic key or a whole relation as a value needs every tag
+    for value in ["feature.relations.map(r, r.tags[feature.tags.key])", "feature.relations"] {
+        let extra = format!("{{ key: tag, value: '${{ {value} }}' }}");
+        assert_eq!(tags, matched_tags(&Harness::new().load_config(&layers(&extra)), &bus), "{value}");
     }
 }

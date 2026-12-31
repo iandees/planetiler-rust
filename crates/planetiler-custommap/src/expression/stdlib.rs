@@ -530,6 +530,14 @@ impl VariableResolver for Resolver<'_> {
             return root.arg_bindings.get(variable).map(|v| CowVal::Borrowed(v.as_ref()));
         }
         let kind = ctx.kind();
+        if let Some(relation) = ctx.relation() {
+            return Some(match variable {
+                contexts::RELATION_TAGS => CowVal::owned(TagsVal::new(relation.tags, ctx.tag_value_producer())),
+                contexts::RELATION_ID => CowVal::owned(CelInt::from(relation.id)),
+                contexts::RELATION_ROLE => opt_str(relation.role),
+                _ => return None,
+            });
+        }
         if kind >= ContextKind::FeaturePostMatch {
             match variable {
                 contexts::MATCH_KEY => return Some(opt_str(ctx.match_key())),
@@ -545,6 +553,10 @@ impl VariableResolver for Resolver<'_> {
         }
         if kind < ContextKind::ProcessFeature || !variable.starts_with("feature") {
             return None;
+        }
+        if variable == contexts::FEATURE_RELATIONS {
+            return (kind >= ContextKind::FeaturePostMatch)
+                .then(|| CowVal::Owned(value_to_static_val(&ctx.feature_relations())));
         }
         let feature = ctx.feature()?;
         Some(match variable {
@@ -709,6 +721,12 @@ pub(crate) fn check_references(expr: &IdedExpr, env: &ScriptEnvironment) -> Resu
                 let segments = qualified_name(&expr.expr).unwrap_or_default();
                 if scope.contains(&segments[0]) {
                     return Ok(());
+                }
+                // checked first since `feature` itself is a variable (the geometry)
+                if segments.starts_with(&["feature", "relations"])
+                    && !env.contains_variable(contexts::FEATURE_RELATIONS)
+                {
+                    return Err(contexts::FEATURE_RELATIONS.to_string());
                 }
                 let mut name = String::new();
                 for segment in &segments {

@@ -881,7 +881,8 @@ ConfiguredMap { root, profile: Arc<ConfiguredProfile>, sources: Vec<ConfiguredSo
 **Contexts.** `contexts::build_root_context(&Arguments, schema.args()) -> Result<Root, ParseException>` iterates
 argument definitions until they settle like Java. `Root` is a cheap `Arc` handle (argument values, `PlanetilerConfig`,
 prebuilt CEL bindings for `args`/`args.<name>`). The nested Java context records are one `Copy` struct
-`ScriptContext<'a>` tagged with a `ContextKind` (`Root < ProcessFeature < FeaturePostMatch < FeatureAttribute`):
+`ScriptContext<'a>` tagged with a `ContextKind`
+(`Root < ProcessRelation < ProcessFeature < FeaturePostMatch < FeatureAttribute`):
 `root.create_process_feature_context(&feature, &tvp)`, `.create_post_match_context(&match_keys)`,
 `.create_attr_zoom_context(&value)`, `root.as_context()`. The input is a `FeatureRef` (a `&dyn SourceFeature`, or
 `SplitTest(&Way)` for `split_osm_way_at_intersections` so no tags are cloned). `ScriptContext` implements
@@ -912,6 +913,15 @@ surface at runtime); `has(m.f)` is rewritten to an internal function so maps wit
 is true (cel-java: false); `replaceRegex` uses `regex` crate syntax (no look-around/backrefs); geometry values
 can't be returned as results (they become `null`). Geometry functions reach the borrowed source feature by indexing
 the geometry value with an internal `"\0name\0args"` key since overloads can't downcast non-`'static` values.
+
+**Relations (upstream #1770).** `in_relation::{InRelation, MatchedRelation}` and `relation_tag_usage` port the Java
+classes. `ContextKind::ProcessRelation` is Java's `ProcessRelation` context; `ScriptEnvironment::without_relations()`
+is `description(root, false)`. Filters and tag usage are collected on `Root` while expressions parse and then moved to
+the profile, since the filters' scripts refer back to the `Root`. `RelationTagUsage` walks the AST from a macro-free
+parser like Java. As with `feature.tags`, a script error makes only that value `null` (Java drops the feature), e.g.
+reading `r.tags.<key>` for a tag a relation doesn't have; `relation.tags.<key>` is `null` when missing. Unlike Java,
+the `MultiExpression` index also always evaluates a negated match on a script key. Custommap has no README here; see
+upstream's for the `__in_relation__` docs.
 
 **Profile.** `ConfiguredProfile::new(schema, root) -> Result<_, ParseException>` implements `Profile`
 (`process_feature` uses a `MultiExpression` index over all features, `split_osm_way_at_intersections`, metadata);
