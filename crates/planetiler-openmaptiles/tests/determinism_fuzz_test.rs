@@ -71,9 +71,7 @@ fn random_options(rng: &mut Rng, max_threads: usize) -> Vec<(&'static str, Strin
     vec![
         ("threads", threads.to_string()),
         ("process_threads", (1 + rng.below(threads)).to_string()),
-        ("write_threads", (1 + rng.below(2)).to_string()),
         ("feature_read_threads", (1 + rng.below(2)).to_string()),
-        ("sort_max_readers", (1 + rng.below(threads)).to_string()),
         ("sort_max_writers", (1 + rng.below(threads)).to_string()),
         ("parallel_tmp_io", rng.flag().to_string()),
         ("storage", storage(rng).to_string()),

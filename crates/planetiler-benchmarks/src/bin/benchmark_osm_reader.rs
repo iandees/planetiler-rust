@@ -71,10 +71,9 @@ fn main() -> anyhow::Result<()> {
     let tmp = PathBuf::from(arguments.get_arg_or("tmpdir", "data/tmp/benchmark_osm_reader"));
     let config = Arc::new(PlanetilerConfig::from(&arguments)?);
     eprintln!(
-        "osm_path={path} profile={profile_name} threads={} process_threads={} write_threads={} nodemap={}/{} lazy={}",
+        "osm_path={path} profile={profile_name} threads={} process_threads={} nodemap={}/{} lazy={}",
         config.threads,
         config.feature_process_threads,
-        config.feature_write_threads,
         config.node_map_type,
         config.node_map_storage,
         config.osm_lazy_reads

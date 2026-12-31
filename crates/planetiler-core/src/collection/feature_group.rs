@@ -4,19 +4,18 @@
 //! # Writing
 //!
 //! Each writing thread creates its own [`RenderedFeatureEncoder`] ([`FeatureGroup::new_rendered_feature_encoder`]) to
-//! serialize [`RenderedFeature`]s into a sort key and msgpack-encoded value, and its own sort writer
-//! ([`FeatureGroup::writer_for_thread`]). [`FeatureGroup::feature_writer`] bundles both into a [`FeatureWriter`], and
-//! [`process_and_write`] is the port of Java's `WorkerPipeline.processAndWrite` that wires a processing step into
-//! per-thread writers (inline or through a write queue).
+//! serialize [`RenderedFeature`]s into a sort key and binary value, and its own [`RunWriter`]
+//! ([`FeatureGroup::writer_for_thread`]), which sorts and stores them in runs. [`FeatureGroup::feature_writer`] bundles
+//! both into a [`FeatureWriter`], and [`process_and_write`] wires a processing step into per-thread writers.
 //!
 //! # Reading
 //!
-//! After all writers are dropped, [`FeatureGroup::prepare`] sorts the features once (it takes `&mut self` because
-//! sorting needs exclusive access to the sorter; when the group is shared in an `Arc` across a worker pipeline, drop
-//! the pipeline and use `Arc::get_mut` / `Arc::into_inner`). Then [`FeatureGroup::iter`] (or
-//! [`FeatureGroup::parallel_iterator`]) yields one [`TileFeatures`] per tile in tile order. `TileFeatures` own their
-//! encoded entries plus an `Arc` to the shared string tables and profile, so they are `Send + 'static` and can be
-//! handed to encoder threads that call [`TileFeatures::get_vector_tile`].
+//! After all writers are dropped, call [`FeatureGroup::prepare`] (it takes `&mut self` to guarantee that; when the
+//! group is shared in an `Arc` across a worker pipeline, drop the pipeline and use `Arc::get_mut` / `Arc::into_inner`).
+//! Then [`FeatureGroup::iter`] yields one [`TileFeatures`] per tile in tile order, or several threads can split the
+//! tiles with [`FeatureGroup::for_each_tile_range`] and each read ranges with [`FeatureGroup::tiles_in_range`].
+//! `TileFeatures` own their encoded entries plus an `Arc` to the shared string tables and profile, so they are
+//! `Send + 'static`.
 //!
 //! Limitation: layer names get compressed into a single byte, so only 256 unique layers are supported, and attribute
 //! keys into 100,000 values (see [`CommonStringEncoder`]).
@@ -29,9 +28,8 @@ use anyhow::Context;
 use hashbrown::HashMap;
 use tracing::error;
 
-use crate::collection::external_merge_sort::ExternalMergeSort;
-use crate::collection::feature_sort::{self, FeatureIter, FeatureSort, FeatureSortWriter};
 use crate::collection::sortable_feature::SortableFeature;
+use crate::collection::sorted_runs::{END_TILE, FeatureIter, RunWriter, SPAN_BYTES, SortedRuns, TileRange};
 use crate::config::planetiler_config::PlanetilerConfig;
 use crate::geo::geometry_exception::GeometryException;
 use crate::geo::geometry_type::GeometryType;
@@ -42,10 +40,10 @@ use crate::render::rendered_feature::{Group, RenderedFeature};
 use crate::stats::stats::StatsRef;
 use crate::util::common_string_encoder::{AsByte, CommonStringEncoder};
 use crate::util::layer_attr_stats;
+use crate::util::var_int::{put_var_long, try_get_var_long};
 use crate::value::{Tags, Value};
 use crate::vector_tile::{self, VectorGeometry, VectorTile};
-use crate::worker::work_queue::{WorkQueueReader, WorkQueueWriter};
-use crate::worker::worker::Worker;
+use crate::worker::work_queue::WorkQueueReader;
 use crate::worker::worker_pipeline::{Builder, WorkerPipeline};
 
 /// Number of bits the sort key gets packed into.
@@ -56,6 +54,13 @@ pub const SORT_KEY_MAX: i32 = (1 << (SORT_KEY_BITS - 1)) - 1;
 pub const SORT_KEY_MIN: i32 = -(1 << (SORT_KEY_BITS - 1));
 const SORT_KEY_MASK: i64 = (1 << SORT_KEY_BITS) - 1;
 const TILE_ID_BITS: u32 = 33;
+
+// attribute value types, written as one byte before the value
+const STRING_VALUE: u8 = 0;
+const LONG_VALUE: u8 = 1;
+const DOUBLE_VALUE: u8 = 2;
+const FALSE_VALUE: u8 = 3;
+const TRUE_VALUE: u8 = 4;
 
 thread_local! {
     static CURRENT_TILE: Cell<Option<TileCoord>> = const { Cell::new(None) };
@@ -150,7 +155,7 @@ struct Shared {
 
 /// Groups rendered features by tile. See the [module docs](self).
 pub struct FeatureGroup {
-    sorter: Box<dyn FeatureSort>,
+    runs: SortedRuns,
     shared: Arc<Shared>,
     prepared: bool,
 }
@@ -163,16 +168,16 @@ struct StringEncoders {
 }
 
 impl FeatureGroup {
-    /// Returns a feature grouper backed by `sorter`.
+    /// Returns a feature grouper backed by `runs`.
     pub fn new(
-        sorter: Box<dyn FeatureSort>,
+        runs: SortedRuns,
         tile_order: TileOrder,
         profile: Arc<dyn Profile>,
         config: Arc<PlanetilerConfig>,
         stats: StatsRef,
     ) -> FeatureGroup {
         FeatureGroup {
-            sorter,
+            runs,
             shared: Arc::new(Shared {
                 profile,
                 config,
@@ -192,13 +197,13 @@ impl FeatureGroup {
         config: Arc<PlanetilerConfig>,
         stats: StatsRef,
     ) -> FeatureGroup {
-        Self::new(Box::new(feature_sort::new_in_memory()), tile_order, profile, config, stats)
+        Self::new(SortedRuns::in_memory(), tile_order, profile, config, stats)
     }
 
-    /// Returns a feature grouper that writes all elements to disk in chunks, sorts each chunk, then reads back in
-    /// order from those chunks. Suitable for making maps up to planet-scale.
+    /// Returns a feature grouper that writes all elements to disk in sorted runs, then reads back in order by merging
+    /// them. Suitable for making maps up to planet-scale.
     ///
-    /// When `reuse_existing` is true, skips clearing the temp directory so that a previously-sorted feature DB can be
+    /// When `reuse_existing` is true, skips clearing the temp directory so that a previously-written feature DB can be
     /// restored via [`FeatureGroup::init_from_manifest`].
     pub fn new_disk_backed(
         tile_order: TileOrder,
@@ -208,8 +213,8 @@ impl FeatureGroup {
         stats: StatsRef,
         reuse_existing: bool,
     ) -> anyhow::Result<FeatureGroup> {
-        let sorter = ExternalMergeSort::new(temp_dir, reuse_existing, &config, stats.clone())?;
-        Ok(Self::new(Box::new(sorter), tile_order, profile, config, stats))
+        let runs = SortedRuns::new(temp_dir, reuse_existing, &config)?;
+        Ok(Self::new(runs, tile_order, profile, config, stats))
     }
 
     /// Saves the string encoder tables to `path` so they can be restored via [`FeatureGroup::load_string_encoders`].
@@ -247,28 +252,39 @@ impl FeatureGroup {
         Ok(())
     }
 
-    /// Saves the sorted chunk manifest to `path` (only supported for disk-backed groups).
-    pub fn save_chunk_manifest(&self, path: &Path) -> anyhow::Result<()> {
-        self.sorter.save_manifest(path)
+    /// Saves the manifest of sorted runs to `path` (only supported for disk-backed groups).
+    pub fn save_run_manifest(&self, path: &Path) -> anyhow::Result<()> {
+        self.runs.save_manifest(path)
     }
 
-    /// Restores sorted chunks from a manifest written by [`FeatureGroup::save_chunk_manifest`].
+    /// Restores sorted runs from a manifest written by [`FeatureGroup::save_run_manifest`].
     pub fn init_from_manifest(&mut self, path: &Path) -> anyhow::Result<()> {
-        self.sorter.init_from_manifest(path)?;
+        self.runs.restore(path)?;
         self.prepared = true;
         Ok(())
     }
 
     pub fn num_features_written(&self) -> u64 {
-        self.sorter.num_features_written()
+        self.runs.num_features_written()
     }
 
     pub fn disk_usage_bytes(&self) -> u64 {
-        self.sorter.disk_usage_bytes()
+        self.runs.disk_usage_bytes()
     }
 
-    pub fn chunks_to_read(&self) -> usize {
-        self.sorter.chunks_to_read()
+    /// Number of sorted runs that readers merge.
+    pub fn num_runs(&self) -> usize {
+        self.runs.num_runs()
+    }
+
+    /// Total size of all features in bytes, as [`FeatureGroup::for_each_tile_range`] counts them.
+    pub fn total_bytes(&self) -> u64 {
+        self.runs.total_bytes()
+    }
+
+    /// Average number of bytes that reading a tile range reads beyond what it returns.
+    pub fn tile_range_read_overhead_bytes(&self) -> u64 {
+        (self.runs.num_runs() * SPAN_BYTES) as u64
     }
 
     /// The config this group was created with.
@@ -286,21 +302,22 @@ impl FeatureGroup {
         }
     }
 
-    /// Returns a new sort writer for a single thread.
-    pub fn writer_for_thread(&self) -> anyhow::Result<Box<dyn FeatureSortWriter + '_>> {
-        self.sorter.writer_for_thread()
+    /// Returns a new run writer for a single thread.
+    pub fn writer_for_thread(&self) -> anyhow::Result<RunWriter<'_>> {
+        anyhow::ensure!(!self.prepared, "Cannot write after preparing for reading");
+        Ok(self.runs.writer_for_thread())
     }
 
-    /// Returns an encoder and sort writer for a single thread, to write rendered features with
+    /// Returns an encoder and run writer for a single thread, to write rendered features with
     /// [`FeatureWriter::write`].
     pub fn feature_writer(&self) -> anyhow::Result<FeatureWriter<'_>> {
         Ok(FeatureWriter { encoder: self.new_rendered_feature_encoder(), writer: self.writer_for_thread()? })
     }
 
-    /// Sorts features to prepare for grouping after all features have been written. Does nothing if already sorted.
+    /// Prepares for reading after all features have been written.
     pub fn prepare(&mut self) -> anyhow::Result<()> {
         if !self.prepared {
-            self.sorter.sort()?;
+            self.runs.log_runs();
             self.prepared = true;
         }
         Ok(())
@@ -311,7 +328,7 @@ impl FeatureGroup {
         self.prepared
     }
 
-    /// Sorts features if needed, then returns an iterator over the features in each tile, in tile order.
+    /// Prepares if needed, then returns an iterator over the features in each tile, in tile order.
     pub fn iter(&mut self) -> anyhow::Result<TileFeaturesIter> {
         self.prepare()?;
         self.iter_prepared()
@@ -319,16 +336,20 @@ impl FeatureGroup {
 
     /// Returns an iterator over the features in each tile; fails if [`FeatureGroup::prepare`] has not been called.
     pub fn iter_prepared(&self) -> anyhow::Result<TileFeaturesIter> {
-        anyhow::ensure!(self.prepared, "FeatureGroup::prepare must be called before iterating");
-        Ok(TileFeaturesIter::new(self.shared.clone(), self.sorter.iterator(0, 1)?, None))
+        self.tiles_in_range(0, END_TILE)
     }
 
-    /// Reads features using `threads` parallel threads and merges them into a sorted iterator of tiles. Call
-    /// [`TileFeaturesIter::join`] when done to wait for the reader threads.
-    pub fn parallel_iterator(&mut self, threads: usize) -> anyhow::Result<TileFeaturesIter> {
-        self.prepare()?;
-        let par = self.sorter.parallel_iterator(self.shared.stats.clone(), threads)?;
-        Ok(TileFeaturesIter::new(self.shared.clone(), par.iterator, Some(par.reader)))
+    /// Returns the tiles with tile IDs (from the [`TileOrder`]) in `[start_tile, end_tile)` in order. Several threads
+    /// can read separate ranges at the same time.
+    pub fn tiles_in_range(&self, start_tile: u64, end_tile: u64) -> anyhow::Result<TileFeaturesIter> {
+        anyhow::ensure!(self.prepared, "FeatureGroup::prepare must be called before iterating");
+        Ok(TileFeaturesIter::new(self.shared.clone(), self.runs.iterator(start_tile, end_tile)))
+    }
+
+    /// Splits all tiles into consecutive ranges of whole tiles holding about `target_bytes` of features each, in tile
+    /// order, for [`FeatureGroup::tiles_in_range`] to read, until `consumer` returns false.
+    pub fn for_each_tile_range(&self, target_bytes: u64, consumer: impl FnMut(TileRange) -> bool) {
+        self.runs.for_each_tile_range(target_bytes, consumer);
     }
 }
 
@@ -411,6 +432,9 @@ impl RenderedFeatureEncoder {
     }
 }
 
+/// Encodes the value of a feature (upstream #1765, Java's protobuf coded streams): the group and limit if there is one,
+/// the ID, geometry type and scale, attributes (key ID, type, value) and geometry commands. Integers are protobuf
+/// varints, except the group and ID, which are written so that their byte order is their numeric order.
 fn encode_value(
     shared: &Shared,
     strings: &mut StringCache,
@@ -418,42 +442,66 @@ fn encode_value(
     group: Option<&Group>,
     buf: &mut Vec<u8>,
 ) -> anyhow::Result<()> {
-    use rmp::encode::*;
     buf.clear();
     // hasGroup bit in key will tell consumers whether they need to decode group info from value
     if let Some(group) = group {
-        put_sint(buf, group.group);
-        put_sint(buf, group.limit as i64);
+        put_sortable_long(buf, group.group);
+        put_var_long(group.limit as i64, buf);
     }
     // everything written before the attributes must be compared in same_encoding_before_attributes
-    put_sint(buf, feature.id);
-    put_sint(buf, encode_geom_type_and_scale(&feature.geometry) as i8 as i64);
+    put_sortable_long(buf, feature.id);
+    buf.push(encode_geom_type_and_scale(&feature.geometry));
     let attrs = &feature.tags;
     let count = attrs.values().filter(|v| !v.is_null()).count();
-    write_map_len(buf, count as u32)?;
+    put_var_long(count as i64, buf);
     for (key, value) in attrs.iter() {
         if value.is_null() {
             continue;
         }
-        put_sint(buf, strings.key(shared, key)? as i64);
+        put_var_long(strings.key(shared, key)? as i64, buf);
         match value {
-            Value::String(s) => write_str(buf, s)?,
-            Value::Int(i) => put_sint(buf, *i),
-            Value::Float(f) => write_f64(buf, *f as f64)?,
-            Value::Double(d) => write_f64(buf, *d)?,
-            Value::Bool(b) => write_bool(buf, *b)?,
-            other => write_str(buf, &other.to_string())?,
+            Value::String(s) => put_string(buf, s),
+            Value::Int(i) => {
+                buf.push(LONG_VALUE);
+                put_var_long((i << 1) ^ (i >> 63), buf); // zigzag
+            }
+            Value::Float(f) => put_double(buf, *f as f64),
+            Value::Double(d) => put_double(buf, *d),
+            Value::Bool(b) => buf.push(if *b { TRUE_VALUE } else { FALSE_VALUE }),
+            other => put_string(buf, &other.to_string()),
         }
     }
     // Use the same binary format for encoding geometries in output vector tiles. Benchmarking showed it was faster
     // and smaller for encoding/decoding intermediate geometries than alternatives like WKB.
     let commands = feature.geometry.commands();
-    write_array_len(buf, commands.len() as u32)?;
-    buf.reserve(commands.len() * 3);
+    put_var_long(commands.len() as i64, buf);
+    buf.reserve(commands.len() * 2);
     for &command in commands {
-        put_sint(buf, command as i64);
+        put_var_long(command as u32 as i64, buf);
     }
     Ok(())
+}
+
+/// Appends the number of significant bytes of `value` and then those bytes, big-endian, so that the encodings compare
+/// like the values do as unsigned integers.
+#[inline]
+fn put_sortable_long(buf: &mut Vec<u8>, value: i64) {
+    let bytes = (64 - value.leading_zeros() as usize).div_ceil(8);
+    buf.push(bytes as u8);
+    buf.extend_from_slice(&value.to_be_bytes()[8 - bytes..]);
+}
+
+#[inline]
+fn put_string(buf: &mut Vec<u8>, value: &str) {
+    buf.push(STRING_VALUE);
+    put_var_long(value.len() as i64, buf);
+    buf.extend_from_slice(value.as_bytes());
+}
+
+#[inline]
+fn put_double(buf: &mut Vec<u8>, value: f64) {
+    buf.push(DOUBLE_VALUE);
+    buf.extend_from_slice(&value.to_le_bytes());
 }
 
 /// Returns true if [`encode_value`] writes the same bytes for both features up to their attributes, so their relative
@@ -472,41 +520,7 @@ fn sorted_keys(feature: &vector_tile::Feature) -> Vec<&str> {
     keys
 }
 
-/// Appends `val` to `buf` in the smallest msgpack integer encoding (byte-identical to `rmp::encode::write_sint`).
-#[inline]
-fn put_sint(buf: &mut Vec<u8>, val: i64) {
-    if (0..128).contains(&val) {
-        buf.push(val as u8);
-    } else if (-32..0).contains(&val) {
-        buf.push(val as i8 as u8);
-    } else if val < 0 {
-        if val >= -128 {
-            buf.extend_from_slice(&[0xd0, val as i8 as u8]);
-        } else if val >= -32768 {
-            buf.push(0xd1);
-            buf.extend_from_slice(&(val as i16).to_be_bytes());
-        } else if val >= -2147483648 {
-            buf.push(0xd2);
-            buf.extend_from_slice(&(val as i32).to_be_bytes());
-        } else {
-            buf.push(0xd3);
-            buf.extend_from_slice(&val.to_be_bytes());
-        }
-    } else if val < 256 {
-        buf.extend_from_slice(&[0xcc, val as u8]);
-    } else if val < 65536 {
-        buf.push(0xcd);
-        buf.extend_from_slice(&(val as u16).to_be_bytes());
-    } else if val < 4294967296 {
-        buf.push(0xce);
-        buf.extend_from_slice(&(val as u32).to_be_bytes());
-    } else {
-        buf.push(0xcf);
-        buf.extend_from_slice(&(val as u64).to_be_bytes());
-    }
-}
-
-/// Minimal zero-copy msgpack reader for the values written by [`encode_value`].
+/// Zero-copy reader for the values written by [`encode_value`].
 struct Reader<'a> {
     buf: &'a [u8],
 }
@@ -514,7 +528,7 @@ struct Reader<'a> {
 impl<'a> Reader<'a> {
     #[inline]
     fn take(&mut self, n: usize) -> anyhow::Result<&'a [u8]> {
-        anyhow::ensure!(self.buf.len() >= n, "unexpected end of msgpack value");
+        anyhow::ensure!(self.buf.len() >= n, "unexpected end of feature value");
         let (head, rest) = self.buf.split_at(n);
         self.buf = rest;
         Ok(head)
@@ -526,112 +540,55 @@ impl<'a> Reader<'a> {
     }
 
     #[inline]
-    fn be<const N: usize>(&mut self) -> anyhow::Result<[u8; N]> {
-        Ok(self.take(N)?.try_into().expect("length checked"))
+    fn varint(&mut self) -> anyhow::Result<i64> {
+        try_get_var_long(&mut self.buf).context("unexpected end of feature value")
     }
 
-    /// Reads `n` ints (as written by [`put_sint`] for geometry commands, which fit in an `i32`) into `out`.
     #[inline]
-    fn ints_into(&mut self, n: usize, out: &mut Vec<i32>) -> anyhow::Result<()> {
-        let mut buf = self.buf;
+    fn len(&mut self) -> anyhow::Result<usize> {
+        let len = usize::try_from(self.varint()?)?;
+        // every item takes at least one byte, so this also bounds what gets preallocated
+        anyhow::ensure!(len <= self.buf.len(), "invalid length in feature value");
+        Ok(len)
+    }
+
+    fn sortable_long(&mut self) -> anyhow::Result<i64> {
+        let n = self.u8()? as usize;
+        anyhow::ensure!(n <= 8, "invalid integer in feature value");
+        Ok(self.take(n)?.iter().fold(0, |value, &b| (value << 8) | b as i64))
+    }
+
+    /// Reads `n` geometry commands into `out`.
+    #[inline]
+    fn commands_into(&mut self, n: usize, out: &mut Vec<i32>) -> anyhow::Result<()> {
         for _ in 0..n {
-            let (value, len) = match *buf {
-                [m @ 0x00..=0x7f, ..] => (m as i32, 1),
-                [m @ 0xe0..=0xff, ..] => (m as i8 as i32, 1),
-                [0xcc, b, ..] => (b as i32, 2),
-                [0xcd, b0, b1, ..] => (u16::from_be_bytes([b0, b1]) as i32, 3),
-                [0xd0, b, ..] => (b as i8 as i32, 2),
-                [0xd1, b0, b1, ..] => (i16::from_be_bytes([b0, b1]) as i32, 3),
-                _ => {
-                    self.buf = buf;
-                    out.push(self.int()? as i32);
-                    buf = self.buf;
-                    continue;
-                }
-            };
-            out.push(value);
-            buf = &buf[len..];
+            out.push(self.varint()? as i32);
         }
-        self.buf = buf;
         Ok(())
     }
 
-    fn int_from_marker(&mut self, m: u8) -> anyhow::Result<Option<i64>> {
-        Ok(Some(match m {
-            0x00..=0x7f => m as i64,
-            0xe0..=0xff => m as i8 as i64,
-            0xcc => self.u8()? as i64,
-            0xcd => u16::from_be_bytes(self.be()?) as i64,
-            0xce => u32::from_be_bytes(self.be()?) as i64,
-            0xcf => u64::from_be_bytes(self.be()?) as i64,
-            0xd0 => self.u8()? as i8 as i64,
-            0xd1 => i16::from_be_bytes(self.be()?) as i64,
-            0xd2 => i32::from_be_bytes(self.be()?) as i64,
-            0xd3 => i64::from_be_bytes(self.be()?),
-            _ => return Ok(None),
-        }))
-    }
-
-    #[inline]
-    fn int(&mut self) -> anyhow::Result<i64> {
-        let m = self.u8()?;
-        self.int_from_marker(m)?.ok_or_else(|| anyhow::anyhow!("expected msgpack int, got marker {m:#x}"))
-    }
-
-    fn len(&mut self, m: u8, fix_lo: u8, fix_hi: u8, m16: u8, m32: u8) -> anyhow::Result<usize> {
-        if (fix_lo..=fix_hi).contains(&m) {
-            Ok((m - fix_lo) as usize)
-        } else if m == m16 {
-            Ok(u16::from_be_bytes(self.be()?) as usize)
-        } else if m == m32 {
-            Ok(u32::from_be_bytes(self.be()?) as usize)
-        } else {
-            anyhow::bail!("unexpected msgpack marker {m:#x}")
-        }
-    }
-
-    fn map_len(&mut self) -> anyhow::Result<usize> {
-        let m = self.u8()?;
-        self.len(m, 0x80, 0x8f, 0xde, 0xdf)
-    }
-
-    fn array_len(&mut self) -> anyhow::Result<usize> {
-        let m = self.u8()?;
-        self.len(m, 0x90, 0x9f, 0xdc, 0xdd)
-    }
-
-    /// Reads any value, returning `None` for values the decoder ignores (nil).
-    fn value(&mut self) -> anyhow::Result<Option<Value>> {
-        let m = self.u8()?;
-        if let Some(i) = self.int_from_marker(m)? {
-            return Ok(Some(Value::Int(i)));
-        }
-        let str_len = match m {
-            0xa0..=0xbf => Some((m - 0xa0) as usize),
-            0xd9 => Some(self.u8()? as usize),
-            0xda => Some(u16::from_be_bytes(self.be()?) as usize),
-            0xdb => Some(u32::from_be_bytes(self.be()?) as usize),
-            _ => None,
-        };
-        if let Some(n) = str_len {
-            let bytes = self.take(n)?;
-            return Ok(Some(Value::String(Arc::from(std::str::from_utf8(bytes)?))));
-        }
-        Ok(match m {
-            0xc0 => None,
-            0xc2 => Some(Value::Bool(false)),
-            0xc3 => Some(Value::Bool(true)),
-            0xca => Some(Value::Double(f32::from_be_bytes(self.be()?) as f64)),
-            0xcb => Some(Value::Double(f64::from_be_bytes(self.be()?))),
-            _ => anyhow::bail!("unsupported msgpack marker {m:#x}"),
+    fn value(&mut self) -> anyhow::Result<Value> {
+        Ok(match self.u8()? {
+            STRING_VALUE => {
+                let len = self.len()?;
+                Value::String(Arc::from(std::str::from_utf8(self.take(len)?)?))
+            }
+            LONG_VALUE => {
+                let n = self.varint()? as u64;
+                Value::Int((n >> 1) as i64 ^ -((n & 1) as i64))
+            }
+            DOUBLE_VALUE => Value::Double(f64::from_le_bytes(self.take(8)?.try_into()?)),
+            FALSE_VALUE => Value::Bool(false),
+            TRUE_VALUE => Value::Bool(true),
+            other => anyhow::bail!("unknown attribute value type {other}"),
         })
     }
 }
 
 fn peek_at_group_info(encoded: &[u8]) -> anyhow::Result<Group> {
     let mut r = Reader { buf: encoded };
-    let group = r.int()?;
-    let limit = r.int()? as i32;
+    let group = r.sortable_long()?;
+    let limit = r.varint()? as i32;
     Ok(Group { group, limit })
 }
 
@@ -641,10 +598,10 @@ impl crate::util::file_utils::DiskBacked for FeatureGroup {
     }
 }
 
-/// Encodes rendered features and writes them to a per-thread sort writer.
+/// Encodes rendered features and writes them to a per-thread run writer.
 pub struct FeatureWriter<'a> {
     encoder: RenderedFeatureEncoder,
-    writer: Box<dyn FeatureSortWriter + 'a>,
+    writer: RunWriter<'a>,
 }
 
 impl FeatureWriter<'_> {
@@ -666,8 +623,7 @@ impl FeatureWriter<'_> {
     }
 }
 
-/// Destination for encoded features in [`process_and_write`]: either a sort writer (inline writes) or a queue to
-/// writer threads.
+/// Destination for encoded features in [`process_and_write`].
 pub trait FeatureSink {
     fn accept_parts(&mut self, key: i64, value: &[u8]) -> anyhow::Result<()>;
 
@@ -678,18 +634,10 @@ pub trait FeatureSink {
     }
 }
 
-impl FeatureSink for Box<dyn FeatureSortWriter + '_> {
+impl FeatureSink for RunWriter<'_> {
     #[inline]
     fn accept_parts(&mut self, key: i64, value: &[u8]) -> anyhow::Result<()> {
-        FeatureSortWriter::accept_parts(&mut **self, key, value)
-    }
-}
-
-impl FeatureSink for WorkQueueWriter<SortableFeature> {
-    #[inline]
-    fn accept_parts(&mut self, key: i64, value: &[u8]) -> anyhow::Result<()> {
-        self.accept(SortableFeature::new(key, value.to_vec()));
-        Ok(())
+        RunWriter::accept_parts(self, key, value)
     }
 }
 
@@ -700,18 +648,15 @@ impl FeatureSink for Vec<SortableFeature> {
     }
 }
 
-/// Port of Java's `WorkerPipeline.Builder.processAndWrite`: runs `handler` in `process_threads` threads and, when
-/// `inline_writes` is true, writes features to temp storage directly from the process threads, or when false sends
-/// them through a queue to `write_threads` writer threads.
+/// Port of Java's `WorkerPipeline.Builder.sinkTo` use for processing features: runs `handler` in `process_threads`
+/// threads, each writing its features straight to its own run writer (upstream #1754 removed the writer threads).
 ///
 /// `handler` receives the input items and a [`FeatureSink`]; create a [`RenderedFeatureEncoder`] per thread with
 /// `group.new_rendered_feature_encoder()` and call [`FeatureSink::write`]. After the returned pipeline finishes, drop
 /// it so `group` is uniquely owned again before calling [`FeatureGroup::prepare`].
 pub fn process_and_write<O, F>(
     builder: Builder<O>,
-    inline_writes: bool,
     process_threads: usize,
-    write_threads: usize,
     group: Arc<FeatureGroup>,
     handler: F,
 ) -> WorkerPipeline
@@ -719,26 +664,11 @@ where
     O: Send + 'static,
     F: Fn(&mut WorkQueueReader<O>, &mut dyn FeatureSink) -> anyhow::Result<()> + Send + Sync + 'static,
 {
-    if inline_writes {
-        builder.sink_to("process", process_threads, move |prev| {
-            let mut writer = group.writer_for_thread()?;
-            handler(prev, &mut writer)?;
-            writer.close()
-        })
-    } else {
-        builder
-            .add_worker("process", process_threads, move |prev, next: &mut WorkQueueWriter<SortableFeature>| {
-                handler(prev, next)
-            })
-            .add_buffer_batched("write_queue", 50_000, 1_000)
-            .sink_to("write", write_threads, move |prev| {
-                let mut writer = group.writer_for_thread()?;
-                for item in prev {
-                    writer.accept(item)?;
-                }
-                writer.close()
-            })
-    }
+    builder.sink_to("process", process_threads, move |prev| {
+        let mut writer = group.writer_for_thread()?;
+        handler(prev, &mut writer)?;
+        writer.close()
+    })
 }
 
 /// Iterator over the features in each tile, in tile order.
@@ -746,26 +676,12 @@ pub struct TileFeaturesIter {
     shared: Arc<Shared>,
     entries: FeatureIter,
     pending: Option<SortableFeature>,
-    reader: Option<Worker>,
 }
 
 impl TileFeaturesIter {
-    fn new(shared: Arc<Shared>, mut entries: FeatureIter, reader: Option<Worker>) -> TileFeaturesIter {
+    fn new(shared: Arc<Shared>, mut entries: FeatureIter) -> TileFeaturesIter {
         let pending = entries.next();
-        TileFeaturesIter { shared, entries, pending, reader }
-    }
-
-    /// The parallel reader threads (from [`FeatureGroup::parallel_iterator`]), if any, so progress logs can report
-    /// them.
-    pub fn reader(&self) -> Option<&Worker> {
-        self.reader.as_ref()
-    }
-
-    /// Waits for any parallel reader threads to finish, returning an error if one failed.
-    pub fn join(self) -> anyhow::Result<()> {
-        let TileFeaturesIter { entries, reader, .. } = self;
-        drop(entries);
-        reader.map_or(Ok(()), |reader| reader.await_done())
+        TileFeaturesIter { shared, entries, pending }
     }
 }
 
@@ -862,28 +778,26 @@ impl TileFeatures {
     fn decode_vector_tile_feature(&self, entry: &SortableFeature) -> anyhow::Result<vector_tile::Feature> {
         let mut r = Reader { buf: &entry.value };
         let group = if extract_has_group_from_key(entry.key) {
-            let group = r.int()?;
-            r.int()?; // groupLimit - features over the limit were already discarded
+            let group = r.sortable_long()?;
+            r.varint()?; // groupLimit - features over the limit were already discarded
             group
         } else {
             vector_tile::Feature::NO_GROUP
         };
-        let id = r.int()?;
-        let geom_type_and_scale = r.int()? as u8;
+        let id = r.sortable_long()?;
+        let geom_type_and_scale = r.u8()?;
         let geom_type = decode_geom_type(geom_type_and_scale);
         let scale = decode_scale(geom_type_and_scale);
-        let map_size = r.map_len()?;
+        let map_size = r.len()?;
         let mut attrs = crate::value::tags_with_capacity(map_size);
         let strings = &self.shared.common_value_strings;
         for _ in 0..map_size {
-            let key = strings.decode(r.int()? as u32)?;
-            if let Some(value) = r.value()? {
-                attrs.insert(key.to_string(), value);
-            }
+            let key = strings.decode(r.varint()? as u32)?;
+            attrs.insert(key.to_string(), r.value()?);
         }
-        let command_size = r.array_len()?;
+        let command_size = r.len()?;
         let mut commands = Vec::with_capacity(command_size);
-        r.ints_into(command_size, &mut commands)?;
+        r.commands_into(command_size, &mut commands)?;
         let layer = self.shared.common_layer_strings.decode(extract_layer_id_from_key(entry.key))?;
         Ok(vector_tile::Feature {
             layer: layer.to_string(),
@@ -1082,21 +996,24 @@ mod tests {
     use crate::stats::stats::in_memory;
 
     #[test]
-    fn test_put_sint_matches_rmp() {
-        let mut values = vec![0i64, 1, -1, i64::MIN, i64::MAX];
-        for b in [5u32, 6, 7, 8, 15, 16, 31, 32, 62] {
-            let p = 1i64 << b;
-            values.extend([p - 1, p, p + 1, -p - 1, -p, -p + 1]);
+    fn test_sortable_long_orders_like_unsigned() {
+        let mut values = vec![0i64, 1, i64::MAX, i64::MIN, -1];
+        for b in [8u32, 16, 32, 62] {
+            values.extend([(1 << b) - 1, 1 << b, (1 << b) + 1]);
         }
-        values.extend([-32, -33, 127, 128, 255, 256, -128, -129]);
-        for v in values {
-            let mut a = Vec::new();
-            let mut b = Vec::new();
-            put_sint(&mut a, v);
-            rmp::encode::write_sint(&mut b, v).unwrap();
-            assert_eq!(a, b, "{v}");
-        }
+        values.sort_by_key(|&v| v as u64);
+        let encoded: Vec<Vec<u8>> = values
+            .iter()
+            .map(|&v| {
+                let mut buf = Vec::new();
+                put_sortable_long(&mut buf, v);
+                assert_eq!(v, Reader { buf: &buf }.sortable_long().unwrap());
+                buf
+            })
+            .collect();
+        assert!(encoded.is_sorted(), "{encoded:?}");
     }
+
     use crate::tags;
 
     trait OwnedTags {
@@ -1214,11 +1131,16 @@ mod tests {
             Self::decode_tiles(self.features.iter().unwrap())
         }
 
+        /// Reads each tile range separately, like the archive writer's encoder threads.
         fn get_features_parallel(&mut self) -> Decoded {
-            let mut iter = self.features.parallel_iterator(2).unwrap();
-            let result = Self::decode_tiles(iter.by_ref());
-            iter.join().unwrap();
-            result
+            self.features.prepare().unwrap();
+            let features = &self.features;
+            let mut ranges = Vec::new();
+            features.for_each_tile_range(1, |range| {
+                ranges.push(range);
+                true
+            });
+            Self::decode_tiles(ranges.iter().flat_map(|r| features.tiles_in_range(r.start_tile, r.end_tile).unwrap()))
         }
     }
 
@@ -1668,7 +1590,7 @@ mod tests {
     }
 
     #[test]
-    fn test_msgpack_value_encoding_matches_java() {
+    fn test_value_encoding_matches_java() {
         let h = Harness::new();
         let feature = RenderedFeature::new(
             TileCoord::decode(1),
@@ -1684,21 +1606,19 @@ mod tests {
         let mut encoder = h.features.new_rendered_feature_encoder();
         let (key, value) = encoder.encode(&feature).unwrap();
         assert!(extract_has_group_from_key(key));
-        let mut expected = vec![0xcf, 0, 0, 1, 0, 0, 0, 0, 0]; // group as uint64
-        expected.extend([0xcc, 200]); // limit
-        expected.extend([0xcd, 1, 44]); // id 300
-        expected.extend([0xd0, (17u8 << 3 | 1)]); // geom type + scale as int8 (negative byte)
-        expected.push(0x85); // map with 5 non-null entries
-        expected.extend([0x00, 0xa2, b'a', b'b']);
-        expected.extend([0x01, 0xfb]);
-        expected.push(0x02);
-        expected.push(0xcb);
-        expected.extend(1.5f64.to_be_bytes());
-        expected.push(0x03);
-        expected.push(0xcb);
-        expected.extend(2.5f64.to_be_bytes());
-        expected.extend([0x04, 0xc3]);
-        expected.extend([0x93, 9, 2, 4]);
+        let mut expected = vec![6, 1, 0, 0, 0, 0, 0]; // group: 6 bytes of 1 << 40
+        expected.extend([200, 1]); // limit
+        expected.extend([2, 1, 44]); // id 300
+        expected.push(17 << 3 | 1); // geom type + scale
+        expected.push(5); // 5 non-null attributes
+        expected.extend([0, STRING_VALUE, 2, b'a', b'b']);
+        expected.extend([1, LONG_VALUE, 9]); // zigzag -5
+        expected.extend([2, DOUBLE_VALUE]);
+        expected.extend(1.5f64.to_le_bytes());
+        expected.extend([3, DOUBLE_VALUE]);
+        expected.extend(2.5f64.to_le_bytes());
+        expected.extend([4, TRUE_VALUE]);
+        expected.extend([3, 9, 2, 4]); // commands
         assert_eq!(expected, value);
 
         // decodes back
@@ -1748,15 +1668,13 @@ mod tests {
     #[test]
     fn test_feature_writer_and_process_and_write() {
         use crate::worker::worker_pipeline::WorkerPipeline;
-        for inline in [true, false] {
+        {
             let group =
                 Arc::new(FeatureGroup::new_in_memory(TileOrder::Tms, Arc::new(NullProfile), config(), in_memory()));
             let g2 = group.clone();
             let pipeline = process_and_write(
                 WorkerPipeline::start("test", in_memory()).read_from_tiny("read", vec![1u64, 2, 3]),
-                inline,
                 2,
-                1,
                 group.clone(),
                 move |prev, next| {
                     let mut encoder = g2.new_rendered_feature_encoder();
@@ -1794,7 +1712,7 @@ mod tests {
                 }
             };
             let tiles: Vec<u64> = group.iter().unwrap().map(|t| t.tile_coord().encoded).collect();
-            assert_eq!(vec![1, 2, 3], tiles, "inline={inline}");
+            assert_eq!(vec![1, 2, 3], tiles);
         }
 
         let group = FeatureGroup::new_in_memory(TileOrder::Tms, Arc::new(NullProfile), config(), in_memory());
@@ -1846,10 +1764,10 @@ mod tests {
         }
         disk.prepare().unwrap();
         disk.save_string_encoders(&strings_path).unwrap();
-        disk.save_chunk_manifest(&manifest_path).unwrap();
+        disk.save_run_manifest(&manifest_path).unwrap();
         let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&strings_path).unwrap()).unwrap();
         assert_eq!(serde_json::json!({"layerStrings": ["mylayer"], "valueStrings": ["k"]}), json);
-        // keep `disk` alive: dropping a non-reused ExternalMergeSort deletes its chunk files
+        // keep `disk` alive: dropping a non-reused group deletes its run files
 
         let mut reused = FeatureGroup::new_disk_backed(
             TileOrder::Tms,
@@ -1906,8 +1824,6 @@ mod tests {
         let tiles: Vec<(u64, u64)> =
             disk.iter().unwrap().map(|t| (t.tile_coord().encoded, t.num_features_to_emit())).collect();
         assert_eq!(vec![(1, 2), (2, 1), (3, 1)], tiles);
-        let mut par = disk.parallel_iterator(2).unwrap();
-        assert_eq!(3, par.by_ref().count());
-        par.join().unwrap();
+        assert_eq!(1, disk.tiles_in_range(2, 3).unwrap().count());
     }
 }

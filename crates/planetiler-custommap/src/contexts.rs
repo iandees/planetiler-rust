@@ -145,7 +145,6 @@ impl Root {
         let config = PlanetilerConfig::from(&arguments).map_err(|e| ParseException::new(e.to_string()))?;
         let mut values: HashMap<String, Value> = HashMap::new();
         values.insert("threads".into(), usize_value(config.threads));
-        values.insert("write_threads".into(), usize_value(config.feature_write_threads));
         values.insert("process_threads".into(), usize_value(config.feature_process_threads));
         values.insert("feature_read_threads".into(), usize_value(config.feature_read_threads));
         values.insert("minzoom".into(), Value::Int(config.minzoom as i64));
@@ -153,8 +152,7 @@ impl Root {
         values.insert("render_maxzoom".into(), Value::Int(config.maxzoom_for_rendering as i64));
         values.insert("force".into(), Value::Bool(config.force));
         values.insert("compress_temp".into(), Value::Bool(config.compress_temp_storage));
-        values.insert("mmap_temp".into(), Value::Bool(config.mmap_temp_storage));
-        values.insert("sort_max_readers".into(), usize_value(config.sort_max_readers));
+        values.insert("features_in_memory".into(), Value::Bool(config.features_in_memory));
         values.insert("sort_max_writers".into(), usize_value(config.sort_max_writers));
         values.insert("nodemap_type".into(), Value::str(&config.node_map_type));
         values.insert("nodemap_storage".into(), Value::str(&config.node_map_storage));
