@@ -50,6 +50,7 @@ pub fn main<S: AsRef<str>>(args: &[S]) -> anyhow::Result<()> {
 
     let arguments = Arguments::from_args_or_config_file(args)?;
     let config = PlanetilerConfig::from(&arguments)?;
+    crate::util::log_util::configure_verbosity(&arguments);
     let stats = crate::stats::stats::in_memory();
     let download = arguments.get_boolean("download_osm_tile_weights|download", "download OSM tile weights file", false);
     if arguments.help_requested() {

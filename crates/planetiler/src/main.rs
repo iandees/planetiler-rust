@@ -24,7 +24,11 @@ use std::process::ExitCode;
 
 use anyhow::bail;
 use planetiler_core::config::arguments::Arguments;
-use planetiler_core::util::edit_distance;
+use planetiler_core::util::{edit_distance, log_util};
+use tracing_subscriber::filter::{EnvFilter, dynamic_filter_fn};
+use tracing_subscriber::layer::{Filter, Layer, SubscriberExt};
+use tracing_subscriber::registry::Registry;
+use tracing_subscriber::util::SubscriberInitExt;
 
 /// Where to report bugs.
 const ISSUES_URL: &str = "https://github.com/iandees/planetiler-rust/issues";
@@ -209,6 +213,8 @@ Common options:
       --bounds=<w,s,e,n|planet> only build tiles inside these bounds
   -o, --output=<file>           .pmtiles or .mbtiles
   -f, --force                   overwrite the output
+  -v, --verbose                 log details of each stage, and the causes of errors
+  -q, --quiet                   only log warnings, errors and where the output went
 
 Other commands:
   compare <a> <b>        compare two tile archives
@@ -286,17 +292,25 @@ fn version_line() -> String {
     line
 }
 
+/// Logs to stdout. `--verbose` and `--quiet` set how much, and the `RUST_LOG` environment variable overrides them.
+fn init_logging() {
+    let layer = tracing_subscriber::fmt::layer()
+        .event_format(log_util::LogFormat::default())
+        // `[stage]` prefixes like Java, and messages written verbatim (progress logs embed ANSI colors)
+        .fmt_fields(log_util::fields());
+    let filter: Box<dyn Filter<Registry> + Send + Sync> = match EnvFilter::try_from_default_env() {
+        Ok(filter) => Box::new(filter),
+        Err(_) => Box::new(dynamic_filter_fn(|metadata, _| log_util::enabled(metadata))),
+    };
+    tracing_subscriber::registry().with(layer.with_filter(filter)).init();
+}
+
 fn main() -> ExitCode {
     if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
         println!("{}", version_line());
         return ExitCode::SUCCESS;
     }
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .with_target(false)
-        // `[stage]` prefixes like Java, and messages written verbatim (progress logs embed ANSI colors)
-        .fmt_fields(planetiler_core::util::log_util::fields())
-        .init();
+    init_logging();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (task, args) = match dispatch(args, configured_in_environment()) {
         Ok(Some(result)) => result,
@@ -309,6 +323,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // --verbose adds the chain of causes to errors
+    let flags = Arguments::from_env_or_args(&args).silence();
+    let verbose = flags.get_boolean("verbose|-v", "", false);
     match std::panic::catch_unwind(AssertUnwindSafe(|| task(&args))).unwrap_or_else(|_| {
         // the panic message has been printed by now
         Err(anyhow::anyhow!(
@@ -318,7 +335,11 @@ fn main() -> ExitCode {
     }) {
         Ok(code) => code,
         Err(e) => {
-            tracing::error!("{e:#}");
+            if verbose {
+                tracing::error!("{e:?}");
+            } else {
+                tracing::error!("{e:#}");
+            }
             ExitCode::FAILURE
         }
     }

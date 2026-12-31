@@ -143,6 +143,7 @@ fn run_main(
     today: NaiveDate,
     create: impl FnOnce(Downloader, StatsRef) -> TopOsmTiles,
 ) -> anyhow::Result<()> {
+    crate::util::log_util::configure_verbosity(arguments);
     let config = PlanetilerConfig::from(arguments)?;
     let downloader = Downloader::create(config);
     let stats = arguments.get_stats()?;

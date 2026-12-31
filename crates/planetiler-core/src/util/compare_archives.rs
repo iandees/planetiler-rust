@@ -216,8 +216,9 @@ pub fn main<S: AsRef<str>>(args: &[S]) -> anyhow::Result<i32> {
     let (paths, options): (Vec<&str>, Vec<&str>) = args.iter().map(AsRef::as_ref).partition(|a| !a.starts_with('-'));
     let usage = "Usage: compare [options] {path/to/archive1} {path/to/archive2}";
     let arguments = crate::config::arguments::Arguments::from_args_or_config_file(&options)?;
+    crate::util::log_util::configure_verbosity(&arguments);
     let options = CompareOptions {
-        verbose: arguments.get_boolean("verbose", "log each tile diff and differing feature", false),
+        verbose: arguments.get_boolean("verbose|-v", "log each tile diff and differing feature", false),
         ignore_ids: arguments.get_boolean("ignore_ids", "don't compare feature IDs", false),
         examples: arguments.get_integer("examples", "example differing features to log per layer", 5)?.max(0) as usize,
     };

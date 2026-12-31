@@ -201,7 +201,6 @@ impl Timers {
         let last = inner.current_stage.replace(stage);
         drop(inner);
         if log_start {
-            tracing::info!("");
             tracing::info!("Starting...");
         }
         Finishable { name: name.to_string(), timer, last, timers: self.clone(), restore_log_stage: None }

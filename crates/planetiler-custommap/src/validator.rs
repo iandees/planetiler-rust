@@ -150,6 +150,7 @@ pub fn main<S: AsRef<str>>(args: &[S]) -> anyhow::Result<bool> {
         print!("{}", arguments.options_help());
         return Ok(true);
     }
+    planetiler_core::util::log_util::configure_verbosity(&arguments);
     let mut validator = SchemaValidator::new(&arguments, schema_file, std::io::stdout())?;
     arguments.fail_on_unknown_options()?;
     validator.run_or_watch()

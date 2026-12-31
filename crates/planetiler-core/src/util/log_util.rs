@@ -8,20 +8,105 @@
 //! tracing_subscriber::fmt().fmt_fields(planetiler_core::util::log_util::fields()).init();
 //! ```
 //!
+//! The `planetiler` binary also uses [`LogFormat`] for `H:MM:SS [stage] message` lines, and [`enabled`] so that
+//! `--verbose` and `--quiet` change what gets logged.
+//!
 //! [`Stats::start_stage`](crate::stats::stats::Stats::start_stage) sets the stage, and
 //! [`Worker`](crate::worker::worker::Worker) threads inherit the stage of the thread that started them as
 //! `[parent:prefix]`, like Java.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Instant;
 
+use tracing::{Level, Metadata};
 use tracing_subscriber::field::RecordFields;
-use tracing_subscriber::fmt::FormatFields;
 use tracing_subscriber::fmt::format::Writer;
+use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
+use tracing_subscriber::registry::LookupSpan;
+
+use crate::config::arguments::Arguments;
+use crate::util::ansi_colors;
 
 /// Log target for lines shown without the time and stage, like the closing lines of a run.
 pub const UNTIMED: &str = "planetiler::untimed";
 /// Log target for the line saying where the output went, shown even with `--quiet`.
 pub const RESULT: &str = "planetiler::result";
+
+const QUIET: u8 = 0;
+const NORMAL: u8 = 1;
+const VERBOSE: u8 = 2;
+
+static VERBOSITY: AtomicU8 = AtomicU8::new(NORMAL);
+
+/// Sets how much gets logged from the `verbose` (`-v`) and `quiet` (`-q`) arguments. Anything that reads arguments
+/// calls this first, so that they are known options.
+pub fn configure_verbosity(arguments: &Arguments) {
+    let verbose = arguments.get_boolean("verbose|-v", "log more details", false);
+    let quiet = arguments.get_boolean("quiet|-q", "only log warnings, errors and where the output went", false);
+    if verbose {
+        VERBOSITY.store(VERBOSE, Ordering::Relaxed);
+    } else if quiet {
+        VERBOSITY.store(QUIET, Ordering::Relaxed);
+    }
+}
+
+/// Returns true if an event should be logged given the verbosity.
+pub fn enabled(metadata: &Metadata<'_>) -> bool {
+    let level = *metadata.level();
+    match VERBOSITY.load(Ordering::Relaxed) {
+        QUIET => level <= Level::WARN || metadata.target() == RESULT,
+        // debug logs of dependencies are too much
+        VERBOSE => level <= Level::INFO || (level == Level::DEBUG && metadata.target().starts_with("planetiler")),
+        _ => level <= Level::INFO,
+    }
+}
+
+/// Formats log lines as `H:MM:SS [stage] message`, with the time since the program started and a `WRN` or `ERR` tag on
+/// problems. [`UNTIMED`] and [`RESULT`] lines only get the message.
+pub struct LogFormat {
+    start: Instant,
+}
+
+impl Default for LogFormat {
+    fn default() -> LogFormat {
+        LogFormat { start: Instant::now() }
+    }
+}
+
+impl<S, N> FormatEvent<S, N> for LogFormat
+where
+    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+    N: for<'a> FormatFields<'a> + 'static,
+{
+    fn format_event(
+        &self,
+        context: &FmtContext<'_, S, N>,
+        mut writer: Writer<'_>,
+        event: &tracing::Event<'_>,
+    ) -> std::fmt::Result {
+        let target = event.metadata().target();
+        if target != UNTIMED && target != RESULT {
+            let seconds = self.start.elapsed().as_secs();
+            write!(writer, "{}:{:02}:{:02} ", seconds / 3600, seconds / 60 % 60, seconds % 60)?;
+            let level = *event.metadata().level();
+            if level == Level::ERROR {
+                write!(writer, "{} ", ansi_colors::red("ERR"))?;
+            } else if level == Level::WARN {
+                write!(writer, "{} ", ansi_colors::yellow("WRN"))?;
+            }
+        } else {
+            // these read as plain text, so leave out the [stage] too
+            let stage = STAGE.with(|s| s.borrow_mut().take());
+            let result = context.field_format().format_fields(writer.by_ref(), event);
+            STAGE.with(|s| *s.borrow_mut() = stage);
+            result?;
+            return writeln!(writer);
+        }
+        context.field_format().format_fields(writer.by_ref(), event)?;
+        writeln!(writer)
+    }
+}
 
 thread_local! {
     static STAGE: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -151,6 +236,24 @@ mod tests {
         fn make_writer(&'a self) -> Buffer {
             self.clone()
         }
+    }
+
+    #[test]
+    fn log_format() {
+        let buffer = Buffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buffer.clone())
+            .event_format(LogFormat::default())
+            .fmt_fields(fields())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            set_stage("stage");
+            tracing::info!("message");
+            tracing::info!(target: UNTIMED, "closing");
+            clear_stage();
+        });
+        let output = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        assert_eq!("0:00:00 [stage] message\nclosing\n", output);
     }
 
     #[test]

@@ -83,8 +83,7 @@ use indexmap::IndexMap;
 use crate::util::disk_space_advice::{self, Disk, DiskSpaceAdvice};
 use crate::util::file_utils::{self, DiskBacked};
 use crate::util::format;
-use crate::util::log_util;
-use crate::util::log_util::{RESULT, UNTIMED};
+use crate::util::log_util::{self, RESULT, UNTIMED};
 use crate::util::overture_stac::OvertureStac;
 use crate::util::resource_usage::ResourceUsage;
 use crate::util::translations::{TranslationProvider, Translations};
@@ -410,6 +409,7 @@ impl Planetiler {
             ansi_colors::set_use_colors(color);
         }
         let tmp_dir = config.tmp_dir.clone();
+        log_util::configure_verbosity(&arguments);
         let only_download_sources = arguments.get_boolean("only_download", "download source data then exit", false);
         let only_run_tests = arguments.file_opt("tests", "run test cases in a yaml then quit");
         let download_mode = DownloadMode::parse(&arguments.get_string(
