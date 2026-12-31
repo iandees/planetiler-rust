@@ -102,52 +102,12 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
     }
 }
 
-/// The `(key, value)` pairs for one key of a list sorted by key, iterated in the order Java's
-/// `SparseUnorderedBinarySearchMultimap.get` returns them: from the entry `Arrays.binarySearch` lands on forwards,
-/// then backwards from the entry before it. This matters because it decides the order of a way's relations (e.g. the
-/// `route_N_*` attributes OpenMapTiles assigns).
-#[derive(Clone, Copy)]
-struct Matches<'a> {
-    run: &'a [(i64, i64)],
-    split: usize,
-}
-
-impl<'a> Matches<'a> {
-    fn is_empty(&self) -> bool {
-        self.run.is_empty()
-    }
-
-    fn len(&self) -> usize {
-        self.run.len()
-    }
-
-    fn iter(&self) -> impl Iterator<Item = &'a (i64, i64)> + 'a {
-        self.run[self.split..].iter().chain(self.run[..self.split].iter().rev())
-    }
-}
-
-/// Returns the pairs with `key` from a list sorted by key (see [`Matches`]).
+/// Returns the pairs with `key` from a list sorted by key, in the order they are stored.
 #[inline]
-fn lookup(pairs: &[(i64, i64)], key: i64) -> Matches<'_> {
-    // Java's Arrays.binarySearch
-    let (mut low, mut high) = (0isize, pairs.len() as isize - 1);
-    let mut mid = None;
-    while low <= high {
-        let m = ((low + high) as usize) >> 1;
-        let v = pairs[m].0;
-        if v < key {
-            low = m as isize + 1;
-        } else if v > key {
-            high = m as isize - 1;
-        } else {
-            mid = Some(m);
-            break;
-        }
-    }
-    let Some(mid) = mid else { return Matches { run: &[], split: 0 } };
-    let start = pairs[..mid].partition_point(|p| p.0 < key);
-    let end = mid + pairs[mid..].partition_point(|p| p.0 == key);
-    Matches { run: &pairs[start..end], split: mid - start }
+fn lookup(pairs: &[(i64, i64)], key: i64) -> &[(i64, i64)] {
+    let start = pairs.partition_point(|p| p.0 < key);
+    let len = pairs[start..].iter().take_while(|p| p.0 == key).count();
+    &pairs[start..start + len]
 }
 
 /// Relation data collected in pass 1 (Java `relationInfo`, `wayToRelations`, `relationToParentRelations`, `roleIds`).
@@ -159,6 +119,8 @@ struct RelationState {
     roles: Vec<Arc<str>>,
     /// way ID -> encoded relation membership, sorted by way ID when frozen
     way_to_relations: Vec<(i64, i64)>,
+    /// node ID -> encoded relation membership, sorted by node ID when frozen
+    node_to_relations: Vec<(i64, i64)>,
     /// relation ID -> encoded parent relation membership, sorted by relation ID when frozen
     relation_to_parent_relations: Vec<(i64, i64)>,
 }
@@ -170,6 +132,8 @@ impl RelationState {
         // time planetiler runs) to keep output deterministic between runs. Ties keep insertion order.
         long_long_multimap::sort_pairs(&mut self.way_to_relations, NOT_ROLE_MASK);
         self.way_to_relations.shrink_to_fit();
+        long_long_multimap::sort_pairs(&mut self.node_to_relations, NOT_ROLE_MASK);
+        self.node_to_relations.shrink_to_fit();
         long_long_multimap::sort_pairs(&mut self.relation_to_parent_relations, NOT_ROLE_MASK);
         self.relation_to_parent_relations.shrink_to_fit();
     }
@@ -202,11 +166,11 @@ impl RelationState {
         (&self.roles[role], encoded & NOT_ROLE_MASK)
     }
 
-    fn parent_relations(&self, relation_id: i64) -> Matches<'_> {
+    fn parent_relations(&self, relation_id: i64) -> &[(i64, i64)] {
         lookup(&self.relation_to_parent_relations, relation_id)
     }
 
-    fn get_relation_memberships(&self, memberships: Matches<'_>) -> Vec<RelationMember<dyn OsmRelationInfo>> {
+    fn get_relation_memberships(&self, memberships: &[(i64, i64)]) -> Vec<RelationMember<dyn OsmRelationInfo>> {
         let mut rels = Vec::new();
         if memberships.is_empty() {
             return rels;
@@ -257,6 +221,7 @@ impl RelationState {
 
     fn estimate_memory_usage_bytes(&self) -> u64 {
         (self.way_to_relations.capacity() * 16
+            + self.node_to_relations.capacity() * 16
             + self.relation_to_parent_relations.capacity() * 16
             + self.relation_info.capacity() * 32
             + self.role_ids.capacity() * 32
@@ -369,8 +334,12 @@ impl<'a> Pass1Worker<'a> {
                             state.relation_info.insert(relation.id, info);
                         }
                         for member in &relation.members {
-                            // TODO handle nodes in relations
                             match member.member_type {
+                                OsmElementType::Node => {
+                                    let encoded =
+                                        state.encode_relation_membership(&member.role, relation.id, &inner.role_sizes);
+                                    state.node_to_relations.push((member.ref_id, encoded));
+                                }
                                 OsmElementType::Way => {
                                     let encoded =
                                         state.encode_relation_membership(&member.role, relation.id, &inner.role_sizes);
@@ -885,7 +854,7 @@ impl OsmReader {
                             OsmElement::Node(node) => {
                                 phaser.arrive(Phase::Nodes)?;
                                 let id = node.id;
-                                let feature = node_feature(node, node_locations.name.clone());
+                                let feature = inner.process_node_pass2(node, &node_locations);
                                 inner.render(&factory, &renderer, &feature, &emitter, "Node", id);
                             }
                             OsmElement::Way(way) => {
@@ -980,7 +949,7 @@ impl OsmReader {
 
     /// Creates the source feature for a node in pass 2 (Java `processNodePass2`).
     pub fn process_node_pass2(&self, node: Node) -> OsmSourceFeature {
-        node_feature(node, self.inner.name.clone())
+        self.inner.process_node_pass2_named(node, self.inner.name.clone())
     }
 
     /// Creates the source feature for a way in pass 2 (Java `processWayPass2`), storing its node IDs if it is part of
@@ -1123,11 +1092,18 @@ fn get_split_way_multiplier(max_way_id: i64) -> i64 {
     split_way_multiplier
 }
 
-fn node_feature(node: Node, name: Arc<str>) -> OsmSourceFeature {
-    OsmSourceFeature::new(OsmElement::Node(node), OsmFeatureKind::Node, true, false, false, name, Vec::new(), None)
-}
-
 impl Inner {
+    /// Java `processNodePass2`.
+    fn process_node_pass2(&self, node: Node, node_locations: &NodeLocations) -> OsmSourceFeature {
+        self.process_node_pass2_named(node, node_locations.name.clone())
+    }
+
+    fn process_node_pass2_named(&self, node: Node, name: Arc<str>) -> OsmSourceFeature {
+        let state = self.relations.read_with(RelationState::freeze);
+        let rels = state.get_relation_memberships(lookup(&state.node_to_relations, node.id));
+        OsmSourceFeature::new(OsmElement::Node(node), OsmFeatureKind::Node, true, false, false, name, rels, None)
+    }
+
     fn process_pass1_blocks<I, E>(&self, blocks: I) -> anyhow::Result<()>
     where
         I: IntoIterator<Item = anyhow::Result<E>>,
@@ -1714,11 +1690,10 @@ mod tests {
     use crate::tags;
 
     #[test]
-    fn lookup_matches_java_multimap_order() {
-        // Java's SparseUnorderedBinarySearchMultimap.get: forwards from Arrays.binarySearch's hit, then backwards
+    fn lookup_returns_values_in_stored_order() {
         let pairs = [(1, 10), (1, 11), (1, 12), (2, 20), (3, 30), (3, 31)];
         let get = |key| lookup(&pairs, key).iter().map(|p| p.1).collect::<Vec<_>>();
-        assert_eq!(vec![12, 11, 10], get(1));
+        assert_eq!(vec![10, 11, 12], get(1));
         assert_eq!(vec![20], get(2));
         assert_eq!(vec![30, 31], get(3));
         assert!(get(4).is_empty());
@@ -2337,6 +2312,35 @@ mod tests {
 
         let feature = reader.process_way_pass2(way, &node_cache).unwrap();
         assert!(feature.relation_info::<TestRelInfo>().is_empty());
+    }
+
+    #[test]
+    fn test_node_and_way_in_relations_ordered_by_id() {
+        let reader = reader_with(rel_info_profile(|r| {
+            Some(vec![Arc::new(TestRelInfo { id: r.id, name: "name" }) as Arc<dyn OsmRelationInfo>])
+        }));
+        let node_cache = reader.new_node_location_provider();
+        let way = Way::with_tags(3, Tags::default(), vec![1, 2]);
+        let mut elements: Vec<OsmElement> =
+            vec![Node::new(1, 0.0, 0.0).into(), node(2, 0.75, 0.75).into(), way.clone().into()];
+        for id in [7, 5, 6] {
+            let (way_role, node_role) = (format!("way{id}"), format!("node{id}"));
+            let members = [(OsmElementType::Way, 3, way_role.as_str()), (OsmElementType::Node, 2, node_role.as_str())];
+            elements.push(rel(id, &members).into());
+        }
+        pass1(&reader, &elements);
+
+        let expected = |kind: &str| -> Vec<RelationMember<TestRelInfo>> {
+            [5, 6, 7]
+                .into_iter()
+                .map(|id| RelationMember::new(format!("{kind}{id}"), Arc::new(TestRelInfo { id, name: "name" })))
+                .collect()
+        };
+        let node1 = reader.process_node_pass2(Node::new(1, 0.0, 0.0));
+        assert!(node1.relation_info::<TestRelInfo>().is_empty());
+        assert_eq!(expected("node"), reader.process_node_pass2(node(2, 0.75, 0.75)).relation_info::<TestRelInfo>());
+        let way = reader.process_way_pass2(way, &node_cache).unwrap();
+        assert_eq!(expected("way"), way.relation_info::<TestRelInfo>());
     }
 
     fn same_info_reader() -> (OsmReader, Arc<TestRelInfo>) {

@@ -578,8 +578,8 @@ reader.close();                            // drops node locations / relation in
   `8 * parse threads` parsed blocks can wait for the writer (a slow block at the head no longer stalls the reader),
   and mmap append stores write through a background I/O thread (`util::async_file_writer`).
   Profile panics in `preprocess_*`/`process_feature`/`finish` are caught and logged like Java exceptions.
-- Relation info (`HashMap<i64, Arc<dyn OsmRelationInfo>>`, last info per relation wins like Java), way->relation and
-  relation->parent memberships (sorted `Vec<(i64, i64)>`, role id in the top 16 bits) and the roaring set of
+- Relation info (`HashMap<i64, Arc<dyn OsmRelationInfo>>`, last info per relation wins like Java), way->relation,
+  node->relation and relation->parent memberships (sorted `Vec<(i64, i64)>`, role id in the top 16 bits) and the roaring set of
   multipolygon way ids are built under a lock in pass 1 and frozen on first pass-2 read (`SealOnRead`).
 - Pass 2 features are `OsmSourceFeature` (one type, `OsmFeatureKind::{Node, Way, FullWay, SplitWay{unique_id},
   Multipolygon}`): owns the decoded element (tags are served from the element, `base().tags` is empty), geometry is
@@ -866,7 +866,8 @@ came from equivalent Python scripts; current Switzerland numbers are in `docs/sw
   0 landcover, 10 transportation; Monaco still identical.
 - Fixes made while comparing: JTS snap rounding in `reduce_precision`, Java multimap order for relation
   memberships (`route_N_*` attributes), Java `HashMap` iteration order for OMT housenumber grouping, custommap OSM
-  tags, empty layers after point-buffer filtering (see above).
+  tags, empty layers after point-buffer filtering (see above). (Upstream #1770 later changed the multimap to return values
+  in stored order, so an element's relations are now simply ordered by relation ID in both.)
 
 ### custommap notes (`crates/planetiler-custommap`)
 
