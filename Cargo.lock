@@ -2286,6 +2286,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "planetiler-shortbread"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "geo",
+ "geo-types",
+ "planetiler-core",
+ "serde_json",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "potential_utf"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"

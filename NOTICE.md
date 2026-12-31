@@ -46,6 +46,14 @@ The cartography and visual design features of the map tile schema are licensed u
 OpenMapTiles schema need to visibly credit "OpenMapTiles.org" or reference "OpenMapTiles" with a link to
 http://openmaptiles.org/.
 
+## planetiler-shortbread
+
+`crates/planetiler-shortbread` is a port of
+[planetiler-shortbread](https://github.com/versatiles-org/planetiler-shortbread) (commit `dcde08b`, the upstream
+Planetiler submodule) by Michael Kreil and contributors (VersaTiles), licensed under the Apache License, Version 2.0
+(see [LICENSE](LICENSE)). The original files carry no copyright notice: its `LICENSE` is the unfilled Apache 2.0 text,
+while its `pom.xml` names "The Unlicense". The schema it implements is [Shortbread](https://shortbread-tiles.org/).
+
 ## Data
 
 `crates/planetiler-core/src/geo/crs/epsg.tsv.zst` contains coordinate reference system definitions derived from the

@@ -7,7 +7,7 @@ The upstream reference checkout lives at `../planetiler-ref/planetiler` (commit 
 ## Port status
 
 The port is feature-complete: every `TODO(port)` marker has been resolved. That covers the core library, all
-readers and archive formats, MVT and MLT output, the OpenMapTiles profile, custom YAML maps, the examples and the CLI.
+readers and archive formats, MVT and MLT output, the OpenMapTiles and Shortbread profiles, custom YAML maps, the examples and the CLI.
 
 **Parity with Java.** Monaco OpenMapTiles output is identical to Java's after decoding. On Switzerland both produce the
 same 23,922 tiles and the same per-layer feature counts in all 16 layers; the remaining differences are listed under
@@ -42,6 +42,7 @@ in every stage. Details, methodology and component benchmarks: [bench/RESULTS.md
 | `planetiler-core`         | `crates/planetiler-core`           |
 | `planetiler-custommap`    | `crates/planetiler-custommap`      |
 | `planetiler-openmaptiles` | `crates/planetiler-openmaptiles`   |
+| `planetiler-shortbread`   | `crates/planetiler-shortbread`     |
 | `planetiler-examples`     | `crates/planetiler-examples`       |
 | `planetiler-benchmarks`   | `crates/planetiler-benchmarks`     |
 | `planetiler-dist`         | `crates/planetiler` (CLI binary)   |
@@ -1016,6 +1017,19 @@ core's `BaseSchemaValidator` (`planetiler verify schema.yml [--watch]`). Tests:
 `tests/{configured_feature_test, expression_tests, schema_tests}.rs` (the latter runs the full shortbread spec through
 the core validator, `SchemaValidatorTest` including the CLI output, plus an ignored `bench_shortbread` throughput
 check: ~0.9M features/s/thread in release).
+
+### planetiler-shortbread notes
+
+- Source: the `planetiler-shortbread` submodule (`org.versatiles.shortbread`, commit `dcde08b`, upstream #1598).
+  `ShortbreadMain`/`Shortbread`/`ShortbreadOptions`/`Experiment` map to `shortbread_main`/`shortbread`/`options`/
+  `experiment`, and `layers/` and `util/` keep their file names. `docs/extensions.md` and `shortbread.spec.yml` are
+  copied from upstream; tests read the former, so update both together when syncing.
+- `shortbread_main::configure` reads the options before creating the runner, to know whether to add the Natural Earth
+  source. The profile reads them again from `config.arguments`, which also registers them for `--help` and the
+  unknown-option check.
+- The elevation check of `MountainPeaks` is written out instead of a regex.
+- Checked against Java (built from the upstream checkout, run with JDK 27): no differing features on Monaco and
+  Liechtenstein, both with the defaults and with 1.1, all experiments and `name_languages=extended`.
 
 ## Follow-ups
 
