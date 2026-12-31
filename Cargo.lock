@@ -2141,6 +2141,7 @@ dependencies = [
  "planetiler-custommap",
  "planetiler-examples",
  "planetiler-openmaptiles",
+ "planetiler-shortbread",
  "tracing",
  "tracing-subscriber",
 ]
@@ -2281,6 +2282,19 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
+name = "planetiler-shortbread"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "geo",
+ "geo-types",
+ "planetiler-core",
+ "serde_json",
  "tempfile",
  "tracing",
 ]

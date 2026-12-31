@@ -13,6 +13,7 @@ repository = "https://github.com/onthegomap/planetiler"
 planetiler-core = { path = "crates/planetiler-core" }
 planetiler-custommap = { path = "crates/planetiler-custommap" }
 planetiler-openmaptiles = { path = "crates/planetiler-openmaptiles" }
+planetiler-shortbread = { path = "crates/planetiler-shortbread" }
 planetiler-examples = { path = "crates/planetiler-examples" }
 
 # geometry

@@ -78,7 +78,7 @@ layers:
 
 ```sh
 target/release/planetiler manholes.yml                   # same as: custom --schema=manholes.yml
-target/release/planetiler shortbread --area=monaco
+target/release/planetiler custom --schema=shortbread.yml --area=monaco
 ```
 
 Schemas can filter and transform features with [CEL](https://cel.dev) expressions, read shapefiles, GeoPackages
@@ -231,7 +231,8 @@ stops with an estimate if it thinks they're too small (`--force` overrides this)
 | Command | What it does |
 |---|---|
 | `openmaptiles` (default) | Build an OpenMapTiles basemap |
-| `custom --schema=<file>`, `<file>.yml`, `shortbread` | Build a map from a YAML schema |
+| `shortbread`, `shortbread-1.1` | Build a [Shortbread](crates/planetiler-shortbread/README.md) basemap |
+| `custom --schema=<file>`, `<file>.yml` | Build a map from a YAML schema |
 | `verify <schema>.yml [--watch]` | Check a schema against its examples |
 | `example-toilets`, `example-bikeroutes`, `example-qa`, `overture`, ... | Example profiles |
 | `check <archive>` | Look for problems like invalid polygons, exits with `1` if it finds any (`--examples=5`) |
@@ -252,6 +253,7 @@ Benchmarks against Java are in `crates/planetiler-benchmarks` and `bench/` (see 
 
 ## License
 
-Apache License 2.0 (see [LICENSE](LICENSE)). `crates/planetiler-openmaptiles` is BSD 3-Clause. See
+Apache License 2.0 (see [LICENSE](LICENSE)). `crates/planetiler-openmaptiles` is BSD 3-Clause, and
+`crates/planetiler-shortbread` is a port of Apache 2.0 code. See
 [NOTICE.md](NOTICE.md) for attributions. OpenStreetMap data is © OpenStreetMap contributors (ODbL), and maps built
 with the OpenMapTiles schema must credit OpenMapTiles.

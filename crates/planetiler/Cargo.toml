@@ -8,6 +8,7 @@ license.workspace = true
 planetiler-core.workspace = true
 planetiler-custommap.workspace = true
 planetiler-openmaptiles.workspace = true
+planetiler-shortbread.workspace = true
 planetiler-examples.workspace = true
 anyhow.workspace = true
 geo-types.workspace = true
