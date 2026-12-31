@@ -29,13 +29,7 @@ fn ok(result: anyhow::Result<()>) -> anyhow::Result<ExitCode> {
 }
 
 fn openmaptiles(args: &[String]) -> anyhow::Result<ExitCode> {
-    // override default sources to fix download issues with maptiler URLs
-    let mut with_default_args = vec![
-        format!("--{}-url", planetiler_openmaptiles::open_map_tiles_profile::NATURAL_EARTH_SOURCE),
-        "https://naciscdn.org/naturalearth/packages/natural_earth_vector.sqlite.zip".to_string(),
-    ];
-    with_default_args.extend(args.iter().cloned());
-    ok(planetiler_openmaptiles::open_map_tiles_main::main(&with_default_args))
+    ok(planetiler_openmaptiles::open_map_tiles_main::main(args))
 }
 
 fn custom(args: &[String]) -> anyhow::Result<ExitCode> {

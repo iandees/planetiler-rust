@@ -40,7 +40,7 @@ fn output() -> &'static Output {
         open_map_tiles_main::run(&Arguments::of_pairs([
             // Override input source locations
             ("osm_path", path(&core_resource("monaco-latest.osm.pbf"))),
-            ("natural_earth_path", path(&core_resource("natural_earth_vector.sqlite.zip"))),
+            ("natural_earth_path", path(&core_resource("natural_earth_shapefiles.zip"))),
             ("water_polygons_path", path(&core_resource("water_polygons.parquet"))),
             ("lake_centerlines_path", path(&core_resource("lake_centerline.parquet"))),
             // Override temp dir location
@@ -51,6 +51,20 @@ fn output() -> &'static Output {
         .unwrap();
         Output { _dir: dir, db_path }
     })
+}
+
+#[test]
+fn test_old_natural_earth_sqlite_fails_with_hint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let arguments = Arguments::of_pairs([
+        ("natural_earth_path", core_resource("natural_earth_vector.sqlite.zip").display().to_string()),
+        ("osm_path", core_resource("monaco-latest.osm.pbf").display().to_string()),
+        ("tmpdir", tmp.path().display().to_string()),
+    ]);
+
+    let error = open_map_tiles_main::run(&arguments).unwrap_err().to_string();
+    assert!(error.contains("natural_earth_vector.sqlite.zip is missing 22 of the 22 shapefiles needed"), "{error}");
+    assert!(error.contains("set --natural-earth-path to a directory to download them into"), "{error}");
 }
 
 fn mbtiles() -> Mbtiles {

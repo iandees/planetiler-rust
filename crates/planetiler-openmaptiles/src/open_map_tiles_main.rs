@@ -10,12 +10,14 @@ use std::sync::Arc;
 use planetiler_core::config::arguments::Arguments;
 use planetiler_core::config::planetiler_config::PlanetilerConfig;
 use planetiler_core::planetiler::Planetiler;
+use planetiler_core::reader::shapefile_options::ShapefileOptions;
 use planetiler_core::stats::stats::StatsRef;
 use planetiler_core::util::translations::Translations;
 
 use crate::generated::open_map_tiles_schema;
 use crate::open_map_tiles_profile::{
-    LAKE_CENTERLINE_SOURCE, NATURAL_EARTH_SOURCE, OSM_SOURCE, OpenMapTilesProfile, WATER_POLYGON_SOURCE,
+    LAKE_CENTERLINE_SOURCE, NATURAL_EARTH_SOURCE, NATURAL_EARTH_TABLES, OSM_SOURCE, OpenMapTilesProfile,
+    WATER_POLYGON_SOURCE,
 };
 
 /// Acknowledgments logged after a successful run.
@@ -53,6 +55,9 @@ pub fn configure(arguments: &Arguments) -> anyhow::Result<Planetiler> {
     let osm_url =
         if area.eq_ignore_ascii_case("planet") { "aws:latest".to_string() } else { format!("geofabrik:{area}") };
 
+    let natural_earth_urls: Vec<String> =
+        NATURAL_EARTH_TABLES.iter().map(|table| format!("https://naciscdn.org/naturalearth/{table}.zip")).collect();
+
     let mut planetiler = Planetiler::create(arguments.clone())?;
     planetiler
         .set_default_languages(open_map_tiles_schema::LANGUAGES)
@@ -80,12 +85,15 @@ pub fn configure(arguments: &Arguments) -> anyhow::Result<Planetiler> {
             sources_dir.join("water_polygons.parquet"),
             "https://planetiler.onthegomap.com/water_polygons.parquet",
         )?
-        // upstream is at https://naciscdn.org/naturalearth/packages/natural_earth_vector.sqlite.zip ,
-        // following is same URL as used in the OpenMapTiles, a mirror maintained by MapTiler
-        .add_natural_earth_source(
+        // Upstream: https://www.naturalearthdata.com/downloads/
+        // --natural_earth_path can also point to the full zip file containing every table, downloaded manually from
+        // https://naciscdn.org/naturalearth/packages/natural_earth_vector.zip
+        .add_shapefile_multi_url_source(
             NATURAL_EARTH_SOURCE,
-            sources_dir.join("natural_earth_vector.sqlite.zip"),
-            Some("https://dev.maptiler.download/geodata/omt/natural_earth_vector.sqlite.zip"),
+            sources_dir.join("natural_earth"),
+            &natural_earth_urls,
+            // match natural earth sqlite attribute names/values
+            ShapefileOptions::default().with_lowercase_attribute_names(true).with_empty_strings_as_null(true),
         )?
         .add_osm_source_with_url(OSM_SOURCE, sources_dir.join(osm_file_name), Some(&osm_url))?
         // override with --mbtiles=... argument or MBTILES=... env var or mbtiles=... in a config file

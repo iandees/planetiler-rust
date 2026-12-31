@@ -89,7 +89,7 @@ fn run(dir: &Path, index: usize, options: &[(&'static str, String)]) -> PathBuf 
     let path = |p: &Path| p.display().to_string();
     let mut args = vec![
         ("osm_path", path(&core_resource("monaco-latest.osm.pbf"))),
-        ("natural_earth_path", path(&core_resource("natural_earth_vector.sqlite.zip"))),
+        ("natural_earth_path", path(&core_resource("natural_earth_shapefiles.zip"))),
         ("water_polygons_path", path(&core_resource("water_polygons.parquet"))),
         ("lake_centerlines_path", path(&core_resource("lake_centerline.parquet"))),
         ("tmpdir", path(&dir.join(format!("tmp-{index}")))),
