@@ -66,7 +66,7 @@ fn env_u64(name: &str) -> Option<u64> {
 fn random_options(rng: &mut Rng, max_threads: usize) -> Vec<(&'static str, String)> {
     // up to twice as many threads as cores, more threads than cores interleave work differently
     let threads = 2 + rng.below(2 * max_threads - 1);
-    let nodemap_type = ["sparsearray", "sortedtable"][rng.below(2)];
+    let nodemap_type = ["compact", "array"][rng.below(2)];
     let storage = |rng: &mut Rng| if rng.flag() { "mmap" } else { "ram" };
     vec![
         ("threads", threads.to_string()),

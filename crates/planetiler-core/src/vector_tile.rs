@@ -82,7 +82,8 @@ pub fn zig_zag_encode(n: i32) -> i32 {
 /// Zig-zag decode a signed integer (see protobuf encoding docs).
 #[inline]
 pub fn zig_zag_decode(n: i32) -> i32 {
-    (n >> 1) ^ (-(n & 1))
+    // shift as unsigned, so that values with the high bit set decode correctly
+    ((n as u32 >> 1) as i32) ^ (-(n & 1))
 }
 
 #[inline]
@@ -2529,8 +2530,12 @@ mod tests {
         for n in [0, 1, -1, 2, -2, 1000, -1000, 1 << 29, -(1 << 29)] {
             assert_eq!(n, zig_zag_decode(zig_zag_encode(n)));
         }
-        assert_eq!(1, zig_zag_encode(-1));
-        assert_eq!(2, zig_zag_encode(1));
+        for (value, encoded) in
+            [(0, 0), (-1, 1), (1, 2), (-2, 3), (2, 4), (1 << 30, i32::MIN), (i32::MAX, -2), (i32::MIN, -1)]
+        {
+            assert_eq!(encoded, zig_zag_encode(value));
+            assert_eq!(value, zig_zag_decode(encoded));
+        }
     }
 
     #[test]

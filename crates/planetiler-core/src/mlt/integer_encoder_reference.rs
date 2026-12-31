@@ -21,6 +21,7 @@ pub struct IntegerEncodingResult {
     /// If rle or delta-rle encoding is used, otherwise can be ignored
     pub num_runs: u32,
     pub physical_level_encoded_values_length: u32,
+    pub fast_pfor: bool,
 }
 
 /// Physical encoding of `values` (Java `encodeFastPfor` / `EncodingUtils.encodeVarints`), zigzag-encoding them first
@@ -98,16 +99,20 @@ fn concat(a: Vec<i32>, b: impl IntoIterator<Item = i32>) -> Vec<i32> {
 }
 
 /// `IntegerEncoder.encodeInt` with `IntegerEncodingOption.AUTO`: picks the smallest of plain, delta, RLE and
-/// delta-RLE (forcing RLE for constant streams).
+/// delta-RLE (forcing RLE for constant streams), with `fast_pfor` also trying varints and keeping the smaller.
 pub fn encode_int(values: &[i32], fast_pfor: bool, signed: bool) -> IntegerEncodingResult {
+    let result = encode_int_with(values, fast_pfor, signed);
+    if !fast_pfor {
+        return result;
+    }
+    let varint = encode_int_with(values, false, signed);
+    if varint.encoded_values.len() < result.encoded_values.len() { varint } else { result }
+}
+
+fn encode_int_with(values: &[i32], fast_pfor: bool, signed: bool) -> IntegerEncodingResult {
     let (mut result, chosen) = encode_int_impl(values, fast_pfor, signed);
     result.encoded_values = chosen.into_bytes();
     result
-}
-
-/// Size of `encode_int(values, fast_pfor, signed).encoded_values` (avoids materializing varint output).
-pub fn encoded_int_size(values: &[i32], fast_pfor: bool, signed: bool) -> usize {
-    encode_int_impl(values, fast_pfor, signed).1.len()
 }
 
 /// Returns the result (without its `encoded_values`) and the chosen candidate encoding.
@@ -182,6 +187,7 @@ fn encode_int_impl(values: &[i32], fast_pfor: bool, signed: bool) -> (IntegerEnc
         encoded_values: Vec::new(),
         num_runs: 0,
         physical_level_encoded_values_length: values.len() as u32,
+        fast_pfor,
     };
     match index {
         2 => {
@@ -272,6 +278,7 @@ pub fn encode_long(values: &[i64], signed: bool) -> IntegerEncodingResult {
         encoded_values: Vec::new(),
         num_runs: 0,
         physical_level_encoded_values_length: values.len() as u32,
+        fast_pfor: false,
     };
     match index {
         0 => result.encoded_values = plain,
@@ -303,7 +310,6 @@ fn physical(fast_pfor: bool) -> PhysicalLevelTechnique {
 fn write_stream(
     out: &mut Vec<u8>,
     encoded: IntegerEncodingResult,
-    physical_level_technique: PhysicalLevelTechnique,
     stream_type: PhysicalStreamType,
     logical_stream_type: Option<LogicalStreamType>,
     num_values: usize,
@@ -313,7 +319,7 @@ fn write_stream(
         logical_stream_type,
         encoded.logical_level_technique1,
         encoded.logical_level_technique2,
-        physical_level_technique,
+        physical(encoded.fast_pfor),
         encoded.physical_level_encoded_values_length,
         encoded.encoded_values.len() as u32,
     );
@@ -336,7 +342,7 @@ pub fn encode_int_stream(
     logical_stream_type: Option<LogicalStreamType>,
 ) {
     let encoded = encode_int(values, fast_pfor, signed);
-    write_stream(out, encoded, physical(fast_pfor), stream_type, logical_stream_type, values.len());
+    write_stream(out, encoded, stream_type, logical_stream_type, values.len());
 }
 
 /// `IntegerEncoder.encodeLongStream`.
@@ -348,7 +354,7 @@ pub fn encode_long_stream(
     logical_stream_type: Option<LogicalStreamType>,
 ) {
     let encoded = encode_long(values, signed);
-    write_stream(out, encoded, PhysicalLevelTechnique::Varint, stream_type, logical_stream_type, values.len());
+    write_stream(out, encoded, stream_type, logical_stream_type, values.len());
 }
 
 /// `IntegerEncoder.encodeMortonCodes`: delta (not zigzag) encoded morton codes.
@@ -368,6 +374,7 @@ pub fn encode_morton_codes(values: &[i32], fast_pfor: bool) -> IntegerEncodingRe
         encoded_values: encode_physical(&deltas, fast_pfor, false),
         num_runs: 0,
         physical_level_encoded_values_length: values.len() as u32,
+        fast_pfor,
     }
 }
 

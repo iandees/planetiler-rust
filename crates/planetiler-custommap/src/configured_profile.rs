@@ -194,6 +194,10 @@ impl Profile for ConfiguredProfile {
         self.schema.is_overlay()
     }
 
+    fn process_untagged_osm_nodes(&self) -> bool {
+        self.schema.process_untagged_osm_nodes()
+    }
+
     fn split_osm_way_at_intersections(&self, way: &Way) -> bool {
         let Some(split) = &self.split_features_at_ways else {
             return false;

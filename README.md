@@ -180,7 +180,7 @@ all with their defaults.
 | `--threads` | all cores | Worker threads |
 | `--tmpdir` | `data/tmp` | Temporary files; put it on a fast SSD with free space |
 | `--storage` | `mmap` | Temp storage: `mmap` (on disk, memory-mapped) or `ram` |
-| `--nodemap-type` | `sparsearray` | Node location map: `sparsearray`, `array` (best for the planet), `sortedtable` |
+| `--nodemap-type` | `compact` | Node location map: `compact` (compressed, ~4-5 bytes per node), `array` (faster only when `maxNodeId * 8` bytes fit in RAM) |
 | `--languages` | profile default | Name languages to include, e.g. `en,de,fr` |
 | `--tile-format` | `mvt` | `mvt` or `mlt` |
 | `--tile-compression` | `gzip` | `gzip` or `none` |
@@ -213,6 +213,7 @@ stops with an estimate if it thinks they're too small (`--force` overrides this)
 | `custom --schema=<file>`, `<file>.yml`, `shortbread` | Build a map from a YAML schema |
 | `verify <schema>.yml [--watch]` | Check a schema against its examples |
 | `example-toilets`, `example-bikeroutes`, `example-qa`, `overture`, ... | Example profiles |
+| `check <archive>` | Look for problems like invalid polygons, exits with `1` if it finds any (`--examples=5`) |
 | `compare <a> <b>` | Compare two archives feature by feature (`--ignore-ids=true`, `--strict=false` to ignore metadata) |
 | `stats --input=<archive>` | Tile and layer size statistics (MVT archives) |
 | `verify-mbtiles <file>` | Check an MBTiles file's metadata and tiles |

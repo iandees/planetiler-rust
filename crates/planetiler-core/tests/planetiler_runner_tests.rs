@@ -2,6 +2,7 @@
 //! (`testPlanetilerRunner*`, `testPlanetilerMemoryCheck*`, `testReuseFeatureDb`).
 
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -27,7 +28,9 @@ use planetiler_core::reader::remote::cached_range_file::CachedRangeFile;
 use planetiler_core::reader::source_feature::SourceFeature;
 use planetiler_core::testing::in_memory_stream_archive::InMemoryStreamArchive;
 use planetiler_core::testing::stub_downloader::StubDownloader;
-use planetiler_core::testing::{ComparableFeature, get_tile_map_with_compression, get_tile_map_with_format};
+use planetiler_core::testing::{
+    ComparableFeature, assert_passes_archive_check, get_tile_map_with_compression, get_tile_map_with_format,
+};
 use planetiler_core::util::gzip::gunzip;
 use planetiler_core::util::overture_stac::OvertureStac;
 use planetiler_core::value::Value;
@@ -71,6 +74,10 @@ fn read_tiles(
         "proto" | "pbf" => Box::new(InMemoryStreamArchive::from_protobuf(output).unwrap()),
         other => panic!("unsupported {other}"),
     };
+    let metadata_is_required = matches!(format, "mbtiles" | "pmtiles");
+    if metadata_is_required {
+        assert_passes_archive_check(archive.as_ref());
+    }
     let tiles = get_tile_map_with_format(archive.as_ref(), compression, tile_format).unwrap();
     let metadata = archive.metadata().unwrap().map(|m| m.to_map());
     (tiles, metadata)
@@ -406,6 +413,7 @@ impl<F: Fn(&dyn SourceFeature, &mut FeatureCollector<'_>) + Send + Sync> Profile
 
 fn mbtiles_tiles(path: &Path) -> BTreeMap<TileCoord, Vec<ComparableFeature>> {
     let db = Mbtiles::new_read_only_database(path).unwrap();
+    assert_passes_archive_check(&db);
     get_tile_map_with_compression(&db, TileCompression::Gzip).unwrap()
 }
 
@@ -1004,6 +1012,63 @@ fn test_shapefile_source_from_several_urls_reads_named_shapefiles_from_one_zip()
     )
     .unwrap();
     assert_eq!(1 + 8, ids.len());
+}
+
+/// A copy of natural_earth_shapefiles.zip with more copies of the ocean shapefile in `tools/`, like Natural Earth's full
+/// package has (upstream issue #1743).
+fn natural_earth_zip_with_ocean_copies_in_tools(dir: &Path) -> PathBuf {
+    let path = dir.join("natural_earth_vector.zip");
+    std::fs::copy(resource("natural_earth_shapefiles.zip"), &path).unwrap();
+    let original = std::fs::File::open(resource("natural_earth_shapefiles.zip")).unwrap();
+    let mut archive = zip::ZipArchive::new(original).unwrap();
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+    let mut writer = zip::ZipWriter::new_append(file).unwrap();
+    for copy_dir in ["tools/a", "tools/b"] {
+        for extension in ["shp", "shx", "dbf", "prj", "cpg"] {
+            let mut content = vec![];
+            archive
+                .by_name(&format!("10m_physical/ne_10m_ocean.{extension}"))
+                .unwrap()
+                .read_to_end(&mut content)
+                .unwrap();
+            writer
+                .start_file(format!("{copy_dir}/ne_10m_ocean.{extension}"), zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(&content).unwrap();
+        }
+    }
+    writer.finish().unwrap();
+    path
+}
+
+#[test]
+fn test_shapefile_source_from_several_urls_ignores_duplicates_of_shapefiles_it_does_not_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let zip = natural_earth_zip_with_ocean_copies_in_tools(temp.path());
+    let ids = run_shapefile_multi_url_source(
+        temp.path(),
+        temp.path().join("shapes"),
+        &["https://naciscdn.org/naturalearth/50m/cultural/ne_50m_urban_areas.zip"],
+        &[format!("--shapes-path={}", zip.display())],
+        None,
+    )
+    .unwrap();
+    assert_eq!(8, ids.len());
+}
+
+#[test]
+fn test_shapefile_source_from_several_urls_fails_on_duplicates_of_shapefiles_it_reads() {
+    let temp = tempfile::tempdir().unwrap();
+    let zip = natural_earth_zip_with_ocean_copies_in_tools(temp.path());
+    let error = run_shapefile_multi_url_source(
+        temp.path(),
+        temp.path().join("shapes"),
+        &["https://naciscdn.org/naturalearth/10m/physical/ne_10m_ocean.zip"],
+        &[format!("--shapes-path={}", zip.display())],
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(format!("{} contains more than one ne_10m_ocean.shp", zip.display()), error.to_string());
 }
 
 #[test]

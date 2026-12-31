@@ -15,13 +15,14 @@
 //! [`shapefile_polygon_handler`](crate::reader::shapefile_polygon_handler) (clockwise rings are shells,
 //! counter-clockwise rings are holes assigned to the smallest shell that contains them).
 //!
-//! DBF attributes map to: `C` -> string (right-trimmed), `N` without decimals -> integer, `N`/`F` with decimals ->
-//! double, `L` -> boolean, `D` -> `YYYY-MM-DD` string (Java uses `java.util.Date`), `I`/`+` -> integer, `O` -> double;
-//! blank values are null.
+//! DBF attributes map to: `C` -> trimmed string (null if it starts with a null byte), `N` without decimals -> integer,
+//! `N`/`F` with decimals or values that don't fit an integer -> double, `L` -> boolean, `D` -> `YYYY-MM-DD` string and
+//! `@`/`T` -> ISO 8601 string (Java uses `java.util.Date`), `I`/`+` -> integer, `O` -> double, `B` -> null, anything
+//! else -> string. Blank numbers and dates and invalid dates are null.
 //!
 //! See the [ESRI Shapefile Specification](https://www.esri.com/content/dam/esrisites/sitecore-archive/Files/Pdfs/library/whitepapers/pdfs/shapefile.pdf).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, BufReader, Read};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -30,12 +31,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use parking_lot::Mutex;
 
 use anyhow::{Context, Result, anyhow, bail};
+use chrono::{NaiveDate, NaiveTime, SecondsFormat};
 use geo_types::{Coord, Geometry, LineString, MultiLineString, MultiPoint, Point, Polygon};
 use tracing::warn;
 
 use crate::config::bounds::Bounds;
 use crate::geo::crs::{Crs, MathTransform, decode_crs, find_math_transform};
 use crate::geo::envelope::Envelope;
+use crate::reader::dbf_charset::Charset;
 use crate::reader::shapefile_options::ShapefileOptions;
 use crate::reader::shapefile_polygon_handler;
 use crate::reader::simple_reader::{
@@ -52,29 +55,6 @@ enum Input {
     Zip { zip: PathBuf, shp: String, dbf: Option<String> },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Charset {
-    Utf8,
-    Latin1,
-}
-
-impl Charset {
-    fn from_cpg(cpg: &str) -> Charset {
-        let normalized = cpg.trim().to_ascii_uppercase().replace(['-', '_'], "");
-        match normalized.as_str() {
-            "UTF8" | "65001" => Charset::Utf8,
-            _ => Charset::Latin1,
-        }
-    }
-
-    fn decode(self, bytes: &[u8]) -> String {
-        match self {
-            Charset::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
-            Charset::Latin1 => bytes.iter().map(|&b| b as char).collect(),
-        }
-    }
-}
-
 /// A column in a dbf file.
 #[derive(Clone, Debug)]
 struct DbfField {
@@ -89,6 +69,7 @@ struct DbfField {
 struct DbfHeader {
     header_length: usize,
     record_length: usize,
+    records: usize,
     fields: Vec<DbfField>,
 }
 
@@ -152,7 +133,10 @@ impl ShapefileReader {
 
         let prj = read_sibling(&input_desc, "prj")?.map(|b| String::from_utf8_lossy(&b).into_owned());
         let cpg = read_sibling(&input_desc, "cpg")?.map(|b| String::from_utf8_lossy(&b).into_owned());
-        let charset = cpg.as_deref().map_or(Charset::Latin1, Charset::from_cpg);
+        let charset = match options.charset.as_deref() {
+            Some(name) => Charset::for_name(name).with_context(|| format!("Unknown charset \"{name}\""))?,
+            None => cpg.as_deref().and_then(|cpg| Charset::from_cpg(cpg, input)).unwrap_or(Charset::LATIN1),
+        };
 
         let source_crs = match prj.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(wkt) => match Crs::parse_wkt(wkt) {
@@ -249,6 +233,7 @@ impl ShapefileReader {
         const BATCH_RECORDS: usize = 4096;
         let record_length = self.dbf.record_length;
         let header_length = self.dbf.header_length;
+        let dbf_records = self.dbf.records;
         let warned_multipatch = AtomicBool::new(false);
         self.with_streams(|shp, dbf| {
             let mut header = [0u8; 100];
@@ -256,6 +241,9 @@ impl ShapefileReader {
             if i32::from_be_bytes(header[0..4].try_into().unwrap()) != 9994 {
                 bail!("Not a shapefile: bad file code");
             }
+            // the header holds the file size in 16-bit words
+            let file_bytes = 2 * u64::from(u32::from_be_bytes(header[24..28].try_into().unwrap()));
+            let mut position = header.len() as u64;
             let mut dbf = dbf;
             if let Some(dbf) = dbf.as_deref_mut() {
                 io::copy(&mut dbf.take(header_length as u64), &mut io::sink())?;
@@ -264,9 +252,11 @@ impl ShapefileReader {
             let mut seq = 0usize;
             let mut batch = RawBatch::new(seq);
             let mut record_count = 0usize;
-            loop {
+            while position < file_bytes {
                 let mut record_header = [0u8; 8];
-                if !read_exact_or_eof(shp, &mut record_header)? {
+                let read = read_fully(shp, &mut record_header)?;
+                if read < record_header.len() {
+                    self.warn_truncated(position + read as u64);
                     break;
                 }
                 let content_length = i32::from_be_bytes(record_header[4..8].try_into().unwrap());
@@ -276,14 +266,23 @@ impl ShapefileReader {
                 let content_length = content_length as usize * 2;
                 let shp_start = batch.shp.len();
                 batch.shp.resize(shp_start + content_length, 0);
-                shp.read_exact(&mut batch.shp[shp_start..]).context("reading shapefile record")?;
+                let read = read_fully(shp, &mut batch.shp[shp_start..]).context("reading shapefile record")?;
+                position += record_header.len() as u64 + read as u64;
+                if read < content_length {
+                    self.warn_truncated(position);
+                    batch.shp.truncate(shp_start);
+                    break;
+                }
                 record_count += 1;
                 let dbf_start = batch.dbf.len();
                 if let Some(dbf) = dbf.as_deref_mut() {
                     batch.dbf.resize(dbf_start + record_length, 0);
                     // read the .shp and .dbf in lockstep so a record that can't be decoded later never shifts the
                     // attributes of the records after it
-                    if !read_exact_or_eof(dbf, &mut batch.dbf[dbf_start..])? || batch.dbf[dbf_start] == 0x1A {
+                    if record_count > dbf_records
+                        || read_fully(dbf, &mut batch.dbf[dbf_start..])? < record_length
+                        || batch.dbf[dbf_start] == 0x1A
+                    {
                         bail!(
                             ".dbf file for {} has fewer records than the .shp file (ended after {} records)",
                             self.layer,
@@ -306,7 +305,8 @@ impl ShapefileReader {
                         false
                     } else {
                         match &self.source_filter {
-                            Some(filter) => record_envelope(shape_type, content).is_some_and(|e| e.intersects(filter)),
+                            // a record too short to have a bounding box is left for decoding to report
+                            Some(filter) => record_envelope(shape_type, content).is_none_or(|e| e.intersects(filter)),
                             None => true,
                         }
                     };
@@ -339,14 +339,14 @@ impl ShapefileReader {
             let geometry = match decode_shape(content, self.transform.as_ref()) {
                 Ok(Some(geometry)) => geometry,
                 Ok(None) => continue,
-                Err(e) if e.is::<UnreadableGeometry>() => {
+                // a broken record in the input (including one that can't be reprojected) isn't fatal
+                Err(e) => {
                     warn!(
-                        "Skipping record {} of {} with a geometry that can't be read: {e}",
+                        "Skipping record {} of {} with a geometry that can't be read: {e:#}",
                         record.number, self.layer
                     );
                     continue;
                 }
-                Err(e) => return Err(e.context(format!("Error decoding record {} of {}", record.number, self.layer))),
             };
             let tags = self.decode_attributes(&batch.dbf[record.dbf.clone()]);
             result.push(ReaderFeature {
@@ -357,6 +357,10 @@ impl ShapefileReader {
             });
         }
         Ok(result)
+    }
+
+    fn warn_truncated(&self, position: u64) {
+        warn!("Stopping at byte {position} of {} since the file ends in the middle of a record", self.layer);
     }
 
     fn decode_attributes(&self, record: &[u8]) -> Tags {
@@ -603,25 +607,38 @@ fn read_dbf_header(input: &Input, charset: Charset) -> Result<DbfHeader> {
     fn parse(reader: &mut dyn Read, charset: Charset) -> Result<DbfHeader> {
         let mut header = [0u8; 32];
         reader.read_exact(&mut header).context("reading dbf header")?;
+        let records = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
         let header_length = u16::from_le_bytes(header[8..10].try_into().unwrap()) as usize;
         let record_length = u16::from_le_bytes(header[10..12].try_into().unwrap()) as usize;
         let mut rest = vec![0u8; header_length.saturating_sub(32)];
         reader.read_exact(&mut rest).context("reading dbf field descriptors")?;
         let mut fields = vec![];
+        let mut names = HashSet::new();
         let mut offset = 1; // deletion flag
         for descriptor in rest.as_chunks::<32>().0 {
             if descriptor[0] == 0x0D {
                 break;
             }
             let name_end = descriptor[..11].iter().position(|&b| b == 0).unwrap_or(11);
-            let name = charset.decode(&descriptor[..name_end]).trim().to_string();
+            let base = java_trim(&charset.decode(&descriptor[..name_end])).to_string();
             let kind = descriptor[11].to_ascii_uppercase();
             let length = descriptor[16] as usize;
             let decimals = descriptor[17];
+            // a field without bytes in the records never has a value, so leave it out
+            if length == 0 {
+                continue;
+            }
+            // when names conflict, append the first number that makes it unique (like GeoTools)
+            let mut name = base.clone();
+            let mut n = 1;
+            while !names.insert(name.clone()) {
+                name = format!("{base}{n}");
+                n += 1;
+            }
             fields.push(DbfField { name, kind, offset, length, decimals });
             offset += length;
         }
-        Ok(DbfHeader { header_length, record_length, fields })
+        Ok(DbfHeader { header_length, record_length, records, fields })
     }
     match input {
         Input::Disk { dbf: Some(dbf), .. } => parse(&mut BufReader::new(std::fs::File::open(dbf)?), charset),
@@ -634,37 +651,40 @@ fn read_dbf_header(input: &Input, charset: Charset) -> Result<DbfHeader> {
     }
 }
 
-fn read_exact_or_eof(reader: &mut dyn Read, buf: &mut [u8]) -> Result<bool> {
+/// Fills `buf` from `reader`, returning how many bytes were read: less than `buf.len()` only at the end of the file.
+fn read_fully(reader: &mut dyn Read, buf: &mut [u8]) -> Result<usize> {
     let mut read = 0;
     while read < buf.len() {
         match reader.read(&mut buf[read..]) {
-            Ok(0) if read == 0 => return Ok(false),
-            Ok(0) => bail!("Unexpected end of file"),
+            Ok(0) => break,
             Ok(n) => read += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e.into()),
         }
     }
-    Ok(true)
+    Ok(read)
 }
 
+/// Java's `String.trim()`: removes leading and trailing characters up to U+0020.
+fn java_trim(s: &str) -> &str {
+    s.trim_matches(|c| c <= ' ')
+}
+
+/// Converts the value of a dbf field like upstream's `DbfReader`.
 fn decode_dbf_value(field: &DbfField, bytes: &[u8], charset: Charset) -> Value {
-    fn trim(bytes: &[u8]) -> &[u8] {
-        let start = bytes.iter().position(|&b| b != b' ' && b != 0).unwrap_or(bytes.len());
-        let end = bytes.iter().rposition(|&b| b != b' ' && b != 0).map_or(start, |e| e + 1);
-        &bytes[start..end.max(start)]
-    }
+    // numbers and dates are ASCII whatever the charset is
+    let ascii = || std::str::from_utf8(bytes).ok().map(java_trim);
     match field.kind {
         b'C' => {
-            let end = bytes.iter().rposition(|&b| b != b' ' && b != 0).map_or(0, |e| e + 1);
-            Value::str(charset.decode(&bytes[..end]))
+            if bytes.first() == Some(&0) {
+                Value::Null
+            } else {
+                Value::str(java_trim(&charset.decode(bytes)))
+            }
         }
         b'N' | b'F' => {
-            let trimmed = trim(bytes);
-            if trimmed.is_empty() || trimmed.iter().all(|&b| b == b'*' || b == b'.') {
-                return Value::Null;
-            }
-            let Ok(s) = std::str::from_utf8(trimmed) else { return Value::Null };
+            // blank or overflowed (******) numbers have no value
+            let Some(s) = ascii().filter(|s| !s.is_empty() && !s.starts_with('*')) else { return Value::Null };
             if field.kind == b'N'
                 && field.decimals == 0
                 && let Ok(i) = s.parse::<i64>()
@@ -673,24 +693,46 @@ fn decode_dbf_value(field: &DbfField, bytes: &[u8], charset: Charset) -> Value {
             }
             s.parse::<f64>().map_or(Value::Null, Value::Double)
         }
-        b'L' => match trim(bytes).first() {
+        b'L' => match bytes.first() {
             Some(b'T' | b't' | b'Y' | b'y') => Value::Bool(true),
             Some(b'F' | b'f' | b'N' | b'n') => Value::Bool(false),
             _ => Value::Null,
         },
-        b'D' => {
-            let trimmed = trim(bytes);
-            if trimmed.len() == 8 && trimmed.iter().all(u8::is_ascii_digit) {
-                let s = std::str::from_utf8(trimmed).unwrap_or_default();
-                Value::str(format!("{}-{}-{}", &s[0..4], &s[4..6], &s[6..8]))
-            } else {
-                Value::Null
-            }
-        }
-        b'I' | b'+' if bytes.len() == 4 => Value::Int(i32::from_le_bytes(bytes.try_into().unwrap()) as i64),
-        b'O' if bytes.len() == 8 => Value::Double(f64::from_le_bytes(bytes.try_into().unwrap())),
-        _ => Value::Null,
+        b'D' => ascii().and_then(parse_date).map_or(Value::Null, Value::str),
+        b'@' | b'T' => parse_timestamp(bytes).map_or(Value::Null, Value::str),
+        b'I' | b'+' => bytes.try_into().map_or(Value::Null, |b| Value::Int(i64::from(i32::from_le_bytes(b)))),
+        b'O' => bytes.try_into().map_or(Value::Null, |b| Value::Double(f64::from_le_bytes(b))),
+        // a memo block number in dBase, a double in FoxPro
+        b'B' => Value::Null,
+        _ => Value::str(java_trim(&charset.decode(bytes))),
     }
+}
+
+/// `YYYYMMDD` as `YYYY-MM-DD`, or `None` for blank, zero and invalid dates.
+fn parse_date(s: &str) -> Option<String> {
+    if s.len() != 8 || s == "00000000" || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let date = NaiveDate::from_ymd_opt(s[0..4].parse().ok()?, s[4..6].parse().ok()?, s[6..8].parse().ok()?)?;
+    Some(date.format("%Y-%m-%d").to_string())
+}
+
+/// A FoxPro `DateTime` or dBase 7 timestamp (the Julian day number, then the milliseconds since midnight UTC) in ISO
+/// 8601 format.
+fn parse_timestamp(bytes: &[u8]) -> Option<String> {
+    /// Julian day number of 0000-12-31, day 0 of the common era.
+    const JULIAN_DAY_OF_CE: i32 = 1_721_425;
+    if bytes.len() != 8 {
+        return None;
+    }
+    let julian_day = i32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    let millis = u32::try_from(i32::from_le_bytes(bytes[4..8].try_into().unwrap())).ok()?;
+    if julian_day <= 0 || millis >= 86_400_000 {
+        return None;
+    }
+    let date = NaiveDate::from_num_days_from_ce_opt(julian_day.checked_sub(JULIAN_DAY_OF_CE)?)?;
+    let time = NaiveTime::from_num_seconds_from_midnight_opt(millis / 1000, millis % 1000 * 1_000_000)?;
+    Some(date.and_time(time).and_utc().to_rfc3339_opts(SecondsFormat::AutoSi, true))
 }
 
 /// Bounding box of a record from its header, without decoding the geometry.
@@ -702,23 +744,6 @@ fn record_envelope(shape_type: i32, content: &[u8]) -> Option<Envelope> {
     }
 }
 
-/// A record whose geometry can't be decoded (GeoTools throws a `RuntimeException` for these): the record is skipped
-/// instead of failing the whole file.
-#[derive(Debug)]
-struct UnreadableGeometry(String);
-
-impl std::fmt::Display for UnreadableGeometry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for UnreadableGeometry {}
-
-fn unreadable(message: &str) -> anyhow::Error {
-    anyhow::Error::new(UnreadableGeometry(message.to_string()))
-}
-
 /// Little-endian cursor over a shapefile record.
 struct Cursor<'a> {
     data: &'a [u8],
@@ -727,7 +752,7 @@ struct Cursor<'a> {
 
 impl Cursor<'_> {
     fn i32(&mut self) -> Result<i32> {
-        let b = self.data.get(self.pos..self.pos + 4).ok_or_else(|| unreadable("truncated shapefile record"))?;
+        let b = self.data.get(self.pos..self.pos + 4).ok_or_else(|| anyhow!("truncated shapefile record"))?;
         self.pos += 4;
         Ok(i32::from_le_bytes(b.try_into().unwrap()))
     }
@@ -735,7 +760,7 @@ impl Cursor<'_> {
     fn count(&mut self) -> Result<usize> {
         let n = self.i32()?;
         if n < 0 {
-            return Err(unreadable("negative count in shapefile record"));
+            bail!("negative count in shapefile record");
         }
         Ok(n as usize)
     }
@@ -745,8 +770,7 @@ impl Cursor<'_> {
     }
 
     fn coords(&mut self, n: usize, transform: Option<&MathTransform>) -> Result<Vec<Coord<f64>>> {
-        let bytes =
-            self.data.get(self.pos..self.pos + n * 16).ok_or_else(|| unreadable("truncated shapefile record"))?;
+        let bytes = self.data.get(self.pos..self.pos + n * 16).ok_or_else(|| anyhow!("truncated shapefile record"))?;
         self.pos += n * 16;
         let mut result = Vec::with_capacity(n);
         for chunk in bytes.as_chunks::<16>().0 {
@@ -795,14 +819,19 @@ fn decode_shape(content: &[u8], transform: Option<&MathTransform>) -> Result<Opt
             for i in 0..num_parts {
                 let start = parts[i].min(num_points);
                 let end = parts.get(i + 1).copied().unwrap_or(num_points).clamp(start, num_points);
-                rings.push(coords.by_ref().take(end - start).collect());
+                let mut ring: Vec<Coord<f64>> = coords.by_ref().take(end - start).collect();
+                // a part needs 2 points to be a line, so repeat a lone point
+                if !is_polygon && ring.len() == 1 {
+                    ring.push(ring[0]);
+                }
+                rings.push(ring);
             }
             if !is_polygon {
                 Geometry::MultiLineString(MultiLineString(rings.into_iter().map(LineString).collect()))
             } else {
                 // e.g. the polygons with 1 ring and no points in Geofabrik extracts (planetiler #1568)
                 let mut polygons = shapefile_polygon_handler::read_polygon(rings)
-                    .ok_or_else(|| unreadable("Polygon record has no ring with at least 4 points"))?;
+                    .ok_or_else(|| anyhow!("Polygon record has no ring with at least 4 points"))?;
                 if let Some(t) = transform {
                     polygons.0 = polygons
                         .0
@@ -819,7 +848,7 @@ fn decode_shape(content: &[u8], transform: Option<&MathTransform>) -> Result<Opt
                 Geometry::MultiPolygon(polygons)
             }
         }
-        other => return Err(unreadable(&format!("Unsupported shape type {other}"))),
+        other => bail!("Unsupported shape type {other}"),
     }))
 }
 
@@ -1185,6 +1214,175 @@ mod tests {
         for (i, feature) in features.iter().enumerate() {
             assert_rectangle(feature, i as i64 + 1);
         }
+    }
+
+    /// Writes a `.dbf` file with `(name, type, length, decimals)` fields and records given as bytes, each starting
+    /// with its deletion flag.
+    fn write_dbf(path: &Path, fields: &[(&str, u8, u8, u8)], records: &[Vec<u8>]) {
+        let header_length = 32 + 32 * fields.len() + 1;
+        let record_length = 1 + fields.iter().map(|f| usize::from(f.2)).sum::<usize>();
+        let mut dbf = vec![0u8; 32];
+        dbf[0] = 3;
+        dbf[4..8].copy_from_slice(&(records.len() as u32).to_le_bytes());
+        dbf[8..10].copy_from_slice(&(header_length as u16).to_le_bytes());
+        dbf[10..12].copy_from_slice(&(record_length as u16).to_le_bytes());
+        for &(name, kind, length, decimals) in fields {
+            let mut descriptor = [0u8; 32];
+            descriptor[..name.len()].copy_from_slice(name.as_bytes());
+            descriptor[11] = kind;
+            descriptor[16] = length;
+            descriptor[17] = decimals;
+            dbf.extend(descriptor);
+        }
+        dbf.push(0x0D);
+        for record in records {
+            assert_eq!(record_length, record.len());
+            dbf.extend(record);
+        }
+        std::fs::write(path, dbf).unwrap();
+    }
+
+    /// Writes one point per record and reads the features back with the `.dbf` fields and records.
+    fn read_dbf(fields: &[(&str, u8, u8, u8)], records: &[Vec<u8>]) -> Vec<Tags> {
+        let dir = tempfile::tempdir().unwrap();
+        let shp_path = dir.path().join("test.shp");
+        write_points(&shp_path, records.len());
+        write_dbf(&dir.path().join("test.dbf"), fields, records);
+        let features = ShapefileReader::new(None, "test", &shp_path).unwrap().read_all().unwrap();
+        features.into_iter().map(|f| f.tags).collect()
+    }
+
+    fn write_points(shp_path: &Path, count: usize) {
+        let table = shapefile::dbase::TableWriterBuilder::new();
+        let mut writer = shapefile::Writer::from_path(shp_path, table).unwrap();
+        for i in 1..=count {
+            let point = shapefile::Point::new(i as f64, i as f64);
+            writer.write_shape_and_record(&point, &shapefile::dbase::Record::default()).unwrap();
+        }
+    }
+
+    #[test]
+    fn reads_dbf_field_types() {
+        let fields = [
+            ("TEXT", b'C', 6, 0),
+            ("SMALL", b'N', 3, 0),
+            ("BIG", b'N', 12, 0),
+            ("DECIMAL", b'N', 6, 2),
+            ("FLOAT", b'F', 8, 3),
+            ("FLAG", b'L', 1, 0),
+            ("DAY", b'D', 8, 0),
+            ("EMPTY", b'C', 0, 0),
+            ("STAMP", b'@', 8, 0),
+            ("DATETIME", b'T', 8, 0),
+            ("INT", b'I', 4, 0),
+            ("DOUBLE", b'O', 8, 0),
+            ("BINARY", b'B', 8, 0),
+            ("OTHER", b'M', 4, 0),
+        ];
+        // 2024-02-29 is Julian day 2460370, then milliseconds since midnight
+        let stamp = [2_460_370i32.to_le_bytes(), 45_296_789i32.to_le_bytes()].concat();
+        let first = [
+            b" ab\tc\0\0 12123456789012  1.25   3.500T20240229".as_slice(),
+            &stamp,
+            &stamp,
+            &(-7i32).to_le_bytes(),
+            &1.5f64.to_le_bytes(),
+            &[1; 8],
+            b" 12 ",
+        ]
+        .concat();
+        let second =
+            [b"       ***            ******        ?20240230".as_slice(), &[b' '; 8], &[0; 28], b"    "].concat();
+        let tags = read_dbf(&fields, &[first, second]);
+        assert_eq!(
+            crate::tags! {
+                "TEXT" => "ab\tc", "SMALL" => 12, "BIG" => 123_456_789_012i64, "DECIMAL" => 1.25, "FLOAT" => 3.5,
+                "FLAG" => true, "DAY" => "2024-02-29", "STAMP" => "2024-02-29T12:34:56.789Z",
+                "DATETIME" => "2024-02-29T12:34:56.789Z", "INT" => -7, "DOUBLE" => 1.5, "BINARY" => Value::Null,
+                "OTHER" => "12"
+            },
+            tags[0]
+        );
+        assert_eq!(Some(&Value::str("")), tags[1].get("TEXT"));
+        for name in ["SMALL", "BIG", "DECIMAL", "FLOAT", "FLAG", "DAY", "STAMP", "DATETIME", "BINARY"] {
+            assert_eq!(Some(&Value::Null), tags[1].get(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn dbf_edge_cases() {
+        // text starting with a null byte, and numbers that don't fit the field type
+        let fields = [("TEXT", b'C', 3, 0), ("SMALL", b'N', 4, 0)];
+        let tags = read_dbf(&fields, &[b" \0xy 1.5".to_vec(), b"  a  1e2".to_vec()]);
+        assert_eq!(crate::tags! {"TEXT" => Value::Null, "SMALL" => 1.5}, tags[0]);
+        assert_eq!(crate::tags! {"TEXT" => "a", "SMALL" => 100.0}, tags[1]);
+        // repeated names get numbers
+        let fields = [("NAME", b'C', 1, 0), ("NAME", b'C', 1, 0), ("NAME1", b'C', 1, 0)];
+        let tags = read_dbf(&fields, &[b" abc".to_vec()]);
+        assert_eq!(vec!["NAME", "NAME1", "NAME11"], tags[0].keys().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn cpg_and_charset_option() {
+        let dir = tempfile::tempdir().unwrap();
+        let shp_path = dir.path().join("test.shp");
+        write_points(&shp_path, 1);
+        write_dbf(&dir.path().join("test.dbf"), &[("name", b'C', 2, 0)], &[" é".as_bytes().to_vec()]);
+        let read = |cpg: &str, charset: Option<&str>| {
+            std::fs::write(dir.path().join("test.cpg"), cpg).unwrap();
+            let options = ShapefileOptions::default().with_charset(charset);
+            let reader = ShapefileReader::with_options("test", &shp_path, &Bounds::world(), &options).unwrap();
+            reader.read_all().unwrap()[0].get_tag("name").unwrap().to_string_lossy().to_string()
+        };
+        for (cpg, expected) in [
+            ("UTF-8", "é"),
+            ("UTF-8\nsecond line", "é"),
+            ("65001", "é"),
+            ("utf8", "é"),
+            ("1252", "Ã©"),
+            ("windows-1251", "Г©"),
+            // DOS code pages
+            ("852", "├ę"),
+            ("CP437", "├⌐"),
+            ("ISO-8859-1", "Ã©"),
+            ("unknown-charset", "Ã©"),
+            ("", "Ã©"),
+        ] {
+            assert_eq!(expected, read(cpg, None), "{cpg}");
+            assert_eq!("é", read(cpg, Some("UTF-8")), "{cpg}");
+        }
+        let options = ShapefileOptions::default().with_charset(Some("unknown-charset"));
+        assert!(ShapefileReader::with_options("test", &shp_path, &Bounds::world(), &options).is_err());
+    }
+
+    #[test]
+    fn stops_at_truncated_record() {
+        for cut in [10, 8 + 128 - 4] {
+            let dir = tempfile::tempdir().unwrap();
+            let shp_path = dir.path().join("test.shp");
+            write_polygons(&shp_path, 3);
+            let shp = std::fs::read(&shp_path).unwrap();
+            // cut in the middle of the last record's content, then in the middle of its header
+            std::fs::write(&shp_path, &shp[..shp.len() - cut]).unwrap();
+            let features = ShapefileReader::new(None, "test", &shp_path).unwrap().read_all().unwrap();
+            assert_eq!(2, features.len());
+            assert_rectangle(&features[1], 2);
+        }
+    }
+
+    #[test]
+    fn skips_deleted_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let shp_path = dir.path().join("test.shp");
+        write_polygons(&shp_path, 3);
+        let mut dbf = std::fs::read(dir.path().join("test.dbf")).unwrap();
+        let header_length = usize::from(u16::from_le_bytes([dbf[8], dbf[9]]));
+        dbf[header_length] = b'*';
+        std::fs::write(dir.path().join("test.dbf"), dbf).unwrap();
+        let features = ShapefileReader::new(None, "test", &shp_path).unwrap().read_all().unwrap();
+        assert_eq!(2, features.len());
+        assert_rectangle(&features[0], 2);
+        assert_rectangle(&features[1], 3);
     }
 
     #[test]

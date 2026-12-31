@@ -8,12 +8,16 @@
 //! write to the same segment concurrently. On the first read all writable mappings are dropped and the whole file is
 //! mapped read-only, optionally with `madvise(MADV_RANDOM)`.
 //!
+//! With `madvise`, [`LongLongMap::will_need`] also gives the OS a `MADV_WILLNEED` hint for each run of pages that the
+//! given keys are on, so it can read them in the background before they are needed. OSM pass 2 passes it the node IDs
+//! that the ways in a block need.
+//!
 //! Missing values are stored as 0, so a value of 0 reads back as [`MISSING_VALUE`] (same as Java).
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 
 use anyhow::Context;
 use memmap2::{Mmap, MmapOptions, MmapRaw};
@@ -21,6 +25,7 @@ use parking_lot::Mutex;
 
 use super::append_store_mmap::map_read_only;
 use super::long_long_map::{LongLongMap, LongLongMapWriter, MISSING_VALUE};
+use crate::util::madvise::PAGE_SIZE;
 
 /// 1GB writable segments by default.
 const DEFAULT_SEGMENT_BITS: u32 = 30;
@@ -47,6 +52,10 @@ pub struct ArrayLongLongMapMmap {
     sealed: AtomicBool,
     active_writers: AtomicUsize,
     read: OnceLock<Option<Mmap>>,
+    /// A best-effort record of recently hinted pages (`recent_hints[page % len] == page`), shared by all readers, so
+    /// the same page doesn't get a system call over and over. A lost or stale entry only costs one extra or one missing
+    /// hint.
+    recent_hints: OnceLock<Box<[AtomicU64]>>,
 }
 
 impl ArrayLongLongMapMmap {
@@ -82,6 +91,7 @@ impl ArrayLongLongMapMmap {
             sealed: AtomicBool::new(false),
             active_writers: AtomicUsize::new(0),
             read: OnceLock::new(),
+            recent_hints: OnceLock::new(),
         })
     }
 
@@ -135,6 +145,35 @@ impl ArrayLongLongMapMmap {
                 map_read_only(&file, self.madvise).unwrap_or_else(|e| panic!("Unable to map {:?}: {e}", self.path))
             })
             .as_ref()
+    }
+}
+
+impl ArrayLongLongMapMmap {
+    /// Returns the byte ranges of the runs of pages that hold `keys` and weren't hinted recently.
+    fn pages_to_hint(&self, keys: &[i64], page_size: u64, file_size: u64) -> Vec<(u64, u64)> {
+        let num_pages = file_size.div_ceil(page_size);
+        let mut pages: Vec<u64> = Vec::with_capacity(keys.len());
+        for &key in keys {
+            let page = key as u64 / (page_size / 8);
+            if key >= 0 && page < num_pages && pages.last() != Some(&page) {
+                pages.push(page);
+            }
+        }
+        pages.sort_unstable();
+        pages.dedup();
+        let recent = self.recent_hints.get_or_init(|| (0..1 << 16).map(|_| AtomicU64::new(u64::MAX)).collect());
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        for page in pages {
+            if recent[page as usize & (recent.len() - 1)].swap(page, Ordering::Relaxed) == page {
+                continue;
+            }
+            let (start, end) = (page * page_size, (page + 1) * page_size);
+            match runs.last_mut() {
+                Some(run) if run.1 == start => run.1 = end,
+                _ => runs.push((start, end)),
+            }
+        }
+        runs
     }
 }
 
@@ -208,8 +247,25 @@ impl LongLongMap for ArrayLongLongMapMmap {
         if result == 0 { MISSING_VALUE } else { result }
     }
 
-    fn supports_parallel_writes(&self) -> bool {
-        true
+    fn prefetches(&self) -> bool {
+        self.madvise && cfg!(unix) && *PAGE_SIZE > 0
+    }
+
+    fn will_need(&self, keys: &[i64]) {
+        if !self.prefetches() {
+            return;
+        }
+        let Some(map) = self.read_map() else {
+            return;
+        };
+        for (start, end) in self.pages_to_hint(keys, *PAGE_SIZE as u64, map.len() as u64) {
+            let offset = start as usize;
+            let length = (end as usize).min(map.len()) - offset;
+            #[cfg(unix)]
+            let _ = map.advise_range(memmap2::Advice::WillNeed, offset, length);
+            #[cfg(not(unix))]
+            let _ = (offset, length);
+        }
     }
 
     fn disk_usage_bytes(&self) -> u64 {
@@ -233,8 +289,9 @@ pub(crate) mod tests {
     use crate::collection::long_long_map::tests::run_sequential_tests;
     use std::sync::Barrier;
 
-    /// Java `ParallelLongLongMapTest`.
-    pub(crate) fn run_parallel_tests(create: &dyn Fn(&Path) -> Box<dyn LongLongMap>) {
+    /// Java `ParallelLongLongMapTest`. `interleaved` also has two writers write keys in between each other's, which
+    /// the compact map does not allow.
+    pub(crate) fn run_parallel_tests(create: &dyn Fn(&Path) -> Box<dyn LongLongMap>, interleaved: bool) {
         // testWaitForBothWritersToClose
         {
             let dir = tempfile::tempdir().unwrap();
@@ -250,7 +307,7 @@ pub(crate) mod tests {
         }
         let limit = 1000i64;
         // testInterleavedWritesFromParallelThreads
-        {
+        if interleaved {
             let dir = tempfile::tempdir().unwrap();
             let map = create(dir.path());
             let ready = Barrier::new(2);
@@ -317,10 +374,35 @@ pub(crate) mod tests {
     #[test]
     fn parallel() {
         for bits in [4, 20] {
-            run_parallel_tests(&|p| {
-                Box::new(ArrayLongLongMapMmap::with_segment_bits(&p.join("node.db"), bits, true).unwrap())
-            });
+            run_parallel_tests(
+                &|p| Box::new(ArrayLongLongMapMmap::with_segment_bits(&p.join("node.db"), bits, true).unwrap()),
+                true,
+            );
         }
+    }
+
+    #[test]
+    fn hints_runs_of_pages_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let map = ArrayLongLongMapMmap::with_segment_bits(&dir.path().join("node.db"), 16, true).unwrap();
+        // 512 keys per 4KB page, in a file of 16 pages
+        let keys = [5 * 512, 0, 1, 512, 3 * 512 + 7, 5 * 512 + 1, 100 * 512, -1];
+        let page = |n: u64| n * 4096;
+        assert_eq!(
+            vec![(page(0), page(2)), (page(3), page(4)), (page(5), page(6))],
+            map.pages_to_hint(&keys, 4096, page(16))
+        );
+        assert_eq!(vec![(page(4), page(5))], map.pages_to_hint(&[4 * 512, 0], 4096, page(16)));
+    }
+
+    #[test]
+    fn will_need_does_not_change_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let map = ArrayLongLongMapMmap::with_segment_bits(&dir.path().join("node.db"), 16, true).unwrap();
+        map.new_writer().put(1000, 2).unwrap();
+        map.will_need(&[1000, 5, -1, i64::MAX]);
+        assert_eq!(2, map.get(1000));
+        assert_eq!(MISSING_VALUE, map.get(5));
     }
 
     #[test]
