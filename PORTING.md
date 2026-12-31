@@ -399,7 +399,7 @@ group.prepare()?;                                  // &mut, sorts once
 let mut tiles = group.parallel_iterator(threads)?; // or group.iter()? / iter_prepared()
 let mut last: Option<TileFeatures> = None;
 for tile in &mut tiles {
-    if tile.has_same_contents(last.as_ref()) { /* reuse previous encoded bytes */ }
+    if tile.produces_same_output_as(last.as_ref()) { /* reuse previous encoded bytes */ }
     let vector_tile = tile.get_vector_tile_with_stats(layer_stats.as_ref()); // runs profile post-processing
     let bytes = vector_tile.encode();
     last = Some(tile);
@@ -407,6 +407,9 @@ for tile in &mut tiles {
 tiles.join()?;
 ```
 `TileFeatures` is `Send + 'static` (holds an `Arc` of shared state), so it can be handed to encoder threads.
+
+Upstream #1755 (store a repeated value once) is not ported: it changes `StagedFeatures` from upstream #1754, and this
+port writes features straight to `ExternalMergeSort` chunk files without that staging buffer.
 
 ### Simple readers (shapefile, geopackage, natural earth, geojson, parquet) notes
 
