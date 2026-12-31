@@ -393,7 +393,7 @@ collapses at z14 leaving only its hole.)
 
 **FeatureGroup (TileArchiveWriter side).** `FeatureGroup::new_in_memory(tile_order, profile: Arc<dyn Profile>,
 config: Arc<PlanetilerConfig>, stats)` / `new_disk_backed(tile_order, dir, profile, config, stats, reuse)`. Sort key
-layout and msgpack value encoding are byte-compatible with Java. Reading:
+layout and value encoding (upstream #1765) are byte-compatible with Java. Reading:
 ```rust
 group.prepare()?;                                  // &mut, after all writers are dropped
 let tiles = group.tiles_in_range(start, end)?;     // or group.iter()? / for_each_tile_range on many threads

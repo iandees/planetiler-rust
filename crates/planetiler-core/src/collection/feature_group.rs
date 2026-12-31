@@ -4,7 +4,7 @@
 //! # Writing
 //!
 //! Each writing thread creates its own [`RenderedFeatureEncoder`] ([`FeatureGroup::new_rendered_feature_encoder`]) to
-//! serialize [`RenderedFeature`]s into a sort key and msgpack-encoded value, and its own [`RunWriter`]
+//! serialize [`RenderedFeature`]s into a sort key and binary value, and its own [`RunWriter`]
 //! ([`FeatureGroup::writer_for_thread`]), which sorts and stores them in runs. [`FeatureGroup::feature_writer`] bundles
 //! both into a [`FeatureWriter`], and [`process_and_write`] wires a processing step into per-thread writers.
 //!
@@ -40,6 +40,7 @@ use crate::render::rendered_feature::{Group, RenderedFeature};
 use crate::stats::stats::StatsRef;
 use crate::util::common_string_encoder::{AsByte, CommonStringEncoder};
 use crate::util::layer_attr_stats;
+use crate::util::var_int::{put_var_long, try_get_var_long};
 use crate::value::{Tags, Value};
 use crate::vector_tile::{self, VectorGeometry, VectorTile};
 use crate::worker::work_queue::WorkQueueReader;
@@ -53,6 +54,13 @@ pub const SORT_KEY_MAX: i32 = (1 << (SORT_KEY_BITS - 1)) - 1;
 pub const SORT_KEY_MIN: i32 = -(1 << (SORT_KEY_BITS - 1));
 const SORT_KEY_MASK: i64 = (1 << SORT_KEY_BITS) - 1;
 const TILE_ID_BITS: u32 = 33;
+
+// attribute value types, written as one byte before the value
+const STRING_VALUE: u8 = 0;
+const LONG_VALUE: u8 = 1;
+const DOUBLE_VALUE: u8 = 2;
+const FALSE_VALUE: u8 = 3;
+const TRUE_VALUE: u8 = 4;
 
 thread_local! {
     static CURRENT_TILE: Cell<Option<TileCoord>> = const { Cell::new(None) };
@@ -424,6 +432,9 @@ impl RenderedFeatureEncoder {
     }
 }
 
+/// Encodes the value of a feature (upstream #1765, Java's protobuf coded streams): the group and limit if there is one,
+/// the ID, geometry type and scale, attributes (key ID, type, value) and geometry commands. Integers are protobuf
+/// varints, except the group and ID, which are written so that their byte order is their numeric order.
 fn encode_value(
     shared: &Shared,
     strings: &mut StringCache,
@@ -431,42 +442,66 @@ fn encode_value(
     group: Option<&Group>,
     buf: &mut Vec<u8>,
 ) -> anyhow::Result<()> {
-    use rmp::encode::*;
     buf.clear();
     // hasGroup bit in key will tell consumers whether they need to decode group info from value
     if let Some(group) = group {
-        put_sint(buf, group.group);
-        put_sint(buf, group.limit as i64);
+        put_sortable_long(buf, group.group);
+        put_var_long(group.limit as i64, buf);
     }
     // everything written before the attributes must be compared in same_encoding_before_attributes
-    put_sint(buf, feature.id);
-    put_sint(buf, encode_geom_type_and_scale(&feature.geometry) as i8 as i64);
+    put_sortable_long(buf, feature.id);
+    buf.push(encode_geom_type_and_scale(&feature.geometry));
     let attrs = &feature.tags;
     let count = attrs.values().filter(|v| !v.is_null()).count();
-    write_map_len(buf, count as u32)?;
+    put_var_long(count as i64, buf);
     for (key, value) in attrs.iter() {
         if value.is_null() {
             continue;
         }
-        put_sint(buf, strings.key(shared, key)? as i64);
+        put_var_long(strings.key(shared, key)? as i64, buf);
         match value {
-            Value::String(s) => write_str(buf, s)?,
-            Value::Int(i) => put_sint(buf, *i),
-            Value::Float(f) => write_f64(buf, *f as f64)?,
-            Value::Double(d) => write_f64(buf, *d)?,
-            Value::Bool(b) => write_bool(buf, *b)?,
-            other => write_str(buf, &other.to_string())?,
+            Value::String(s) => put_string(buf, s),
+            Value::Int(i) => {
+                buf.push(LONG_VALUE);
+                put_var_long((i << 1) ^ (i >> 63), buf); // zigzag
+            }
+            Value::Float(f) => put_double(buf, *f as f64),
+            Value::Double(d) => put_double(buf, *d),
+            Value::Bool(b) => buf.push(if *b { TRUE_VALUE } else { FALSE_VALUE }),
+            other => put_string(buf, &other.to_string()),
         }
     }
     // Use the same binary format for encoding geometries in output vector tiles. Benchmarking showed it was faster
     // and smaller for encoding/decoding intermediate geometries than alternatives like WKB.
     let commands = feature.geometry.commands();
-    write_array_len(buf, commands.len() as u32)?;
-    buf.reserve(commands.len() * 3);
+    put_var_long(commands.len() as i64, buf);
+    buf.reserve(commands.len() * 2);
     for &command in commands {
-        put_sint(buf, command as i64);
+        put_var_long(command as u32 as i64, buf);
     }
     Ok(())
+}
+
+/// Appends the number of significant bytes of `value` and then those bytes, big-endian, so that the encodings compare
+/// like the values do as unsigned integers.
+#[inline]
+fn put_sortable_long(buf: &mut Vec<u8>, value: i64) {
+    let bytes = (64 - value.leading_zeros() as usize).div_ceil(8);
+    buf.push(bytes as u8);
+    buf.extend_from_slice(&value.to_be_bytes()[8 - bytes..]);
+}
+
+#[inline]
+fn put_string(buf: &mut Vec<u8>, value: &str) {
+    buf.push(STRING_VALUE);
+    put_var_long(value.len() as i64, buf);
+    buf.extend_from_slice(value.as_bytes());
+}
+
+#[inline]
+fn put_double(buf: &mut Vec<u8>, value: f64) {
+    buf.push(DOUBLE_VALUE);
+    buf.extend_from_slice(&value.to_le_bytes());
 }
 
 /// Returns true if [`encode_value`] writes the same bytes for both features up to their attributes, so their relative
@@ -485,41 +520,7 @@ fn sorted_keys(feature: &vector_tile::Feature) -> Vec<&str> {
     keys
 }
 
-/// Appends `val` to `buf` in the smallest msgpack integer encoding (byte-identical to `rmp::encode::write_sint`).
-#[inline]
-fn put_sint(buf: &mut Vec<u8>, val: i64) {
-    if (0..128).contains(&val) {
-        buf.push(val as u8);
-    } else if (-32..0).contains(&val) {
-        buf.push(val as i8 as u8);
-    } else if val < 0 {
-        if val >= -128 {
-            buf.extend_from_slice(&[0xd0, val as i8 as u8]);
-        } else if val >= -32768 {
-            buf.push(0xd1);
-            buf.extend_from_slice(&(val as i16).to_be_bytes());
-        } else if val >= -2147483648 {
-            buf.push(0xd2);
-            buf.extend_from_slice(&(val as i32).to_be_bytes());
-        } else {
-            buf.push(0xd3);
-            buf.extend_from_slice(&val.to_be_bytes());
-        }
-    } else if val < 256 {
-        buf.extend_from_slice(&[0xcc, val as u8]);
-    } else if val < 65536 {
-        buf.push(0xcd);
-        buf.extend_from_slice(&(val as u16).to_be_bytes());
-    } else if val < 4294967296 {
-        buf.push(0xce);
-        buf.extend_from_slice(&(val as u32).to_be_bytes());
-    } else {
-        buf.push(0xcf);
-        buf.extend_from_slice(&(val as u64).to_be_bytes());
-    }
-}
-
-/// Minimal zero-copy msgpack reader for the values written by [`encode_value`].
+/// Zero-copy reader for the values written by [`encode_value`].
 struct Reader<'a> {
     buf: &'a [u8],
 }
@@ -527,7 +528,7 @@ struct Reader<'a> {
 impl<'a> Reader<'a> {
     #[inline]
     fn take(&mut self, n: usize) -> anyhow::Result<&'a [u8]> {
-        anyhow::ensure!(self.buf.len() >= n, "unexpected end of msgpack value");
+        anyhow::ensure!(self.buf.len() >= n, "unexpected end of feature value");
         let (head, rest) = self.buf.split_at(n);
         self.buf = rest;
         Ok(head)
@@ -539,112 +540,55 @@ impl<'a> Reader<'a> {
     }
 
     #[inline]
-    fn be<const N: usize>(&mut self) -> anyhow::Result<[u8; N]> {
-        Ok(self.take(N)?.try_into().expect("length checked"))
+    fn varint(&mut self) -> anyhow::Result<i64> {
+        try_get_var_long(&mut self.buf).context("unexpected end of feature value")
     }
 
-    /// Reads `n` ints (as written by [`put_sint`] for geometry commands, which fit in an `i32`) into `out`.
     #[inline]
-    fn ints_into(&mut self, n: usize, out: &mut Vec<i32>) -> anyhow::Result<()> {
-        let mut buf = self.buf;
+    fn len(&mut self) -> anyhow::Result<usize> {
+        let len = usize::try_from(self.varint()?)?;
+        // every item takes at least one byte, so this also bounds what gets preallocated
+        anyhow::ensure!(len <= self.buf.len(), "invalid length in feature value");
+        Ok(len)
+    }
+
+    fn sortable_long(&mut self) -> anyhow::Result<i64> {
+        let n = self.u8()? as usize;
+        anyhow::ensure!(n <= 8, "invalid integer in feature value");
+        Ok(self.take(n)?.iter().fold(0, |value, &b| (value << 8) | b as i64))
+    }
+
+    /// Reads `n` geometry commands into `out`.
+    #[inline]
+    fn commands_into(&mut self, n: usize, out: &mut Vec<i32>) -> anyhow::Result<()> {
         for _ in 0..n {
-            let (value, len) = match *buf {
-                [m @ 0x00..=0x7f, ..] => (m as i32, 1),
-                [m @ 0xe0..=0xff, ..] => (m as i8 as i32, 1),
-                [0xcc, b, ..] => (b as i32, 2),
-                [0xcd, b0, b1, ..] => (u16::from_be_bytes([b0, b1]) as i32, 3),
-                [0xd0, b, ..] => (b as i8 as i32, 2),
-                [0xd1, b0, b1, ..] => (i16::from_be_bytes([b0, b1]) as i32, 3),
-                _ => {
-                    self.buf = buf;
-                    out.push(self.int()? as i32);
-                    buf = self.buf;
-                    continue;
-                }
-            };
-            out.push(value);
-            buf = &buf[len..];
+            out.push(self.varint()? as i32);
         }
-        self.buf = buf;
         Ok(())
     }
 
-    fn int_from_marker(&mut self, m: u8) -> anyhow::Result<Option<i64>> {
-        Ok(Some(match m {
-            0x00..=0x7f => m as i64,
-            0xe0..=0xff => m as i8 as i64,
-            0xcc => self.u8()? as i64,
-            0xcd => u16::from_be_bytes(self.be()?) as i64,
-            0xce => u32::from_be_bytes(self.be()?) as i64,
-            0xcf => u64::from_be_bytes(self.be()?) as i64,
-            0xd0 => self.u8()? as i8 as i64,
-            0xd1 => i16::from_be_bytes(self.be()?) as i64,
-            0xd2 => i32::from_be_bytes(self.be()?) as i64,
-            0xd3 => i64::from_be_bytes(self.be()?),
-            _ => return Ok(None),
-        }))
-    }
-
-    #[inline]
-    fn int(&mut self) -> anyhow::Result<i64> {
-        let m = self.u8()?;
-        self.int_from_marker(m)?.ok_or_else(|| anyhow::anyhow!("expected msgpack int, got marker {m:#x}"))
-    }
-
-    fn len(&mut self, m: u8, fix_lo: u8, fix_hi: u8, m16: u8, m32: u8) -> anyhow::Result<usize> {
-        if (fix_lo..=fix_hi).contains(&m) {
-            Ok((m - fix_lo) as usize)
-        } else if m == m16 {
-            Ok(u16::from_be_bytes(self.be()?) as usize)
-        } else if m == m32 {
-            Ok(u32::from_be_bytes(self.be()?) as usize)
-        } else {
-            anyhow::bail!("unexpected msgpack marker {m:#x}")
-        }
-    }
-
-    fn map_len(&mut self) -> anyhow::Result<usize> {
-        let m = self.u8()?;
-        self.len(m, 0x80, 0x8f, 0xde, 0xdf)
-    }
-
-    fn array_len(&mut self) -> anyhow::Result<usize> {
-        let m = self.u8()?;
-        self.len(m, 0x90, 0x9f, 0xdc, 0xdd)
-    }
-
-    /// Reads any value, returning `None` for values the decoder ignores (nil).
-    fn value(&mut self) -> anyhow::Result<Option<Value>> {
-        let m = self.u8()?;
-        if let Some(i) = self.int_from_marker(m)? {
-            return Ok(Some(Value::Int(i)));
-        }
-        let str_len = match m {
-            0xa0..=0xbf => Some((m - 0xa0) as usize),
-            0xd9 => Some(self.u8()? as usize),
-            0xda => Some(u16::from_be_bytes(self.be()?) as usize),
-            0xdb => Some(u32::from_be_bytes(self.be()?) as usize),
-            _ => None,
-        };
-        if let Some(n) = str_len {
-            let bytes = self.take(n)?;
-            return Ok(Some(Value::String(Arc::from(std::str::from_utf8(bytes)?))));
-        }
-        Ok(match m {
-            0xc0 => None,
-            0xc2 => Some(Value::Bool(false)),
-            0xc3 => Some(Value::Bool(true)),
-            0xca => Some(Value::Double(f32::from_be_bytes(self.be()?) as f64)),
-            0xcb => Some(Value::Double(f64::from_be_bytes(self.be()?))),
-            _ => anyhow::bail!("unsupported msgpack marker {m:#x}"),
+    fn value(&mut self) -> anyhow::Result<Value> {
+        Ok(match self.u8()? {
+            STRING_VALUE => {
+                let len = self.len()?;
+                Value::String(Arc::from(std::str::from_utf8(self.take(len)?)?))
+            }
+            LONG_VALUE => {
+                let n = self.varint()? as u64;
+                Value::Int((n >> 1) as i64 ^ -((n & 1) as i64))
+            }
+            DOUBLE_VALUE => Value::Double(f64::from_le_bytes(self.take(8)?.try_into()?)),
+            FALSE_VALUE => Value::Bool(false),
+            TRUE_VALUE => Value::Bool(true),
+            other => anyhow::bail!("unknown attribute value type {other}"),
         })
     }
 }
 
 fn peek_at_group_info(encoded: &[u8]) -> anyhow::Result<Group> {
     let mut r = Reader { buf: encoded };
-    let group = r.int()?;
-    let limit = r.int()? as i32;
+    let group = r.sortable_long()?;
+    let limit = r.varint()? as i32;
     Ok(Group { group, limit })
 }
 
@@ -834,28 +778,26 @@ impl TileFeatures {
     fn decode_vector_tile_feature(&self, entry: &SortableFeature) -> anyhow::Result<vector_tile::Feature> {
         let mut r = Reader { buf: &entry.value };
         let group = if extract_has_group_from_key(entry.key) {
-            let group = r.int()?;
-            r.int()?; // groupLimit - features over the limit were already discarded
+            let group = r.sortable_long()?;
+            r.varint()?; // groupLimit - features over the limit were already discarded
             group
         } else {
             vector_tile::Feature::NO_GROUP
         };
-        let id = r.int()?;
-        let geom_type_and_scale = r.int()? as u8;
+        let id = r.sortable_long()?;
+        let geom_type_and_scale = r.u8()?;
         let geom_type = decode_geom_type(geom_type_and_scale);
         let scale = decode_scale(geom_type_and_scale);
-        let map_size = r.map_len()?;
+        let map_size = r.len()?;
         let mut attrs = crate::value::tags_with_capacity(map_size);
         let strings = &self.shared.common_value_strings;
         for _ in 0..map_size {
-            let key = strings.decode(r.int()? as u32)?;
-            if let Some(value) = r.value()? {
-                attrs.insert(key.to_string(), value);
-            }
+            let key = strings.decode(r.varint()? as u32)?;
+            attrs.insert(key.to_string(), r.value()?);
         }
-        let command_size = r.array_len()?;
+        let command_size = r.len()?;
         let mut commands = Vec::with_capacity(command_size);
-        r.ints_into(command_size, &mut commands)?;
+        r.commands_into(command_size, &mut commands)?;
         let layer = self.shared.common_layer_strings.decode(extract_layer_id_from_key(entry.key))?;
         Ok(vector_tile::Feature {
             layer: layer.to_string(),
@@ -1054,21 +996,24 @@ mod tests {
     use crate::stats::stats::in_memory;
 
     #[test]
-    fn test_put_sint_matches_rmp() {
-        let mut values = vec![0i64, 1, -1, i64::MIN, i64::MAX];
-        for b in [5u32, 6, 7, 8, 15, 16, 31, 32, 62] {
-            let p = 1i64 << b;
-            values.extend([p - 1, p, p + 1, -p - 1, -p, -p + 1]);
+    fn test_sortable_long_orders_like_unsigned() {
+        let mut values = vec![0i64, 1, i64::MAX, i64::MIN, -1];
+        for b in [8u32, 16, 32, 62] {
+            values.extend([(1 << b) - 1, 1 << b, (1 << b) + 1]);
         }
-        values.extend([-32, -33, 127, 128, 255, 256, -128, -129]);
-        for v in values {
-            let mut a = Vec::new();
-            let mut b = Vec::new();
-            put_sint(&mut a, v);
-            rmp::encode::write_sint(&mut b, v).unwrap();
-            assert_eq!(a, b, "{v}");
-        }
+        values.sort_by_key(|&v| v as u64);
+        let encoded: Vec<Vec<u8>> = values
+            .iter()
+            .map(|&v| {
+                let mut buf = Vec::new();
+                put_sortable_long(&mut buf, v);
+                assert_eq!(v, Reader { buf: &buf }.sortable_long().unwrap());
+                buf
+            })
+            .collect();
+        assert!(encoded.is_sorted(), "{encoded:?}");
     }
+
     use crate::tags;
 
     trait OwnedTags {
@@ -1645,7 +1590,7 @@ mod tests {
     }
 
     #[test]
-    fn test_msgpack_value_encoding_matches_java() {
+    fn test_value_encoding_matches_java() {
         let h = Harness::new();
         let feature = RenderedFeature::new(
             TileCoord::decode(1),
@@ -1661,21 +1606,19 @@ mod tests {
         let mut encoder = h.features.new_rendered_feature_encoder();
         let (key, value) = encoder.encode(&feature).unwrap();
         assert!(extract_has_group_from_key(key));
-        let mut expected = vec![0xcf, 0, 0, 1, 0, 0, 0, 0, 0]; // group as uint64
-        expected.extend([0xcc, 200]); // limit
-        expected.extend([0xcd, 1, 44]); // id 300
-        expected.extend([0xd0, (17u8 << 3 | 1)]); // geom type + scale as int8 (negative byte)
-        expected.push(0x85); // map with 5 non-null entries
-        expected.extend([0x00, 0xa2, b'a', b'b']);
-        expected.extend([0x01, 0xfb]);
-        expected.push(0x02);
-        expected.push(0xcb);
-        expected.extend(1.5f64.to_be_bytes());
-        expected.push(0x03);
-        expected.push(0xcb);
-        expected.extend(2.5f64.to_be_bytes());
-        expected.extend([0x04, 0xc3]);
-        expected.extend([0x93, 9, 2, 4]);
+        let mut expected = vec![6, 1, 0, 0, 0, 0, 0]; // group: 6 bytes of 1 << 40
+        expected.extend([200, 1]); // limit
+        expected.extend([2, 1, 44]); // id 300
+        expected.push(17 << 3 | 1); // geom type + scale
+        expected.push(5); // 5 non-null attributes
+        expected.extend([0, STRING_VALUE, 2, b'a', b'b']);
+        expected.extend([1, LONG_VALUE, 9]); // zigzag -5
+        expected.extend([2, DOUBLE_VALUE]);
+        expected.extend(1.5f64.to_le_bytes());
+        expected.extend([3, DOUBLE_VALUE]);
+        expected.extend(2.5f64.to_le_bytes());
+        expected.extend([4, TRUE_VALUE]);
+        expected.extend([3, 9, 2, 4]); // commands
         assert_eq!(expected, value);
 
         // decodes back
