@@ -556,7 +556,8 @@ tiles.join()?;
   `connect_if_unchanged` checks the version before the first missing range, and a changed file fails reads and is
   deleted on close (`ParquetReader` then reopens it). Overture saves each `theme`/`type` file list in
   `stac-lookup.json` (same format as Java's) and reuses it for any bounds unless refreshing.
-- `Planetiler`: `--download=false|cached|streaming|full` (`true` is `cached`) and per-source `--download-<name>`;
+- `Planetiler`: `--download=false|cached|streaming|full` (`true` is `cached`, the default; `--offline` forces `false`)
+  and per-source `--download-<name>`;
   `add_parquet_source_from_url(name, path, url)` (Java `addParquetSource(name, path, url)`); Overture sources read with
   range requests in `cached`/`streaming` mode and list their files for the final map bounds, so when those come from an
   `.osm.pbf` that is still downloading, `run()` reads just its header with a range request, and waits for the whole
@@ -846,6 +847,19 @@ p.run()?;
   existence, wikidata fetch/load, disk + memory checks (`ResourceUsage`, fail unless `--force`), bounds from the OSM
   header then `OsmNodeBoundsProvider` (`--osm_parse_node_bounds` skips the header), stages, `free_<name>_after_read`,
   `TileArchiveWriter`, summary. `--help`/`--version` return `Ok(())` (Java calls `System.exit(0)`).
+- Unknown options (upstream #1742): `Arguments` records which keys set on the command line or in a config file get
+  looked up, and `fail_on_unknown_options` reports the rest. Anything that reads options late has to be read before
+  that check: `run()` reads the writer and metadata options (`tile_archives::read_options`) first. Environment variables
+  are never checked. `--help` (#1712) lists the options read by then (no argument groups or terminal-width wrapping).
+- Logging (#1683, #1703, #1716-#1720): `log_util::LogFormat` prints `H:MM:SS [stage] message`, and `log_util::enabled`
+  applies `--verbose`/`--quiet` unless `RUST_LOG` is set. `Planetiler::set_acknowledgments` sets the credits printed at
+  the end of a run.
+- Errors (#1718, #1727): everything returned as an `Err` prints as one line (`--verbose` shows the cause chain), and a
+  panic that reaches `main` asks for a bug report. `DiskSpaceAdvice` explains full disks.
+- Not ported: log4j configuration, Java profile-as-a-file and launcher features (`setup`, `extract-jar`, `--memory`),
+  JVM out-of-memory handling (#1730, Rust aborts), stack-trace limiting for repeated per-feature errors (those log one
+  line each), deleting temporary files on Ctrl-C, per-source and total download size lines, `done` progress rows,
+  Maven-only fixes (#1706) and removal of deprecated Java methods (#1745).
 - `PlanetilerConfig` is an `Arc`; inferred bounds produce a *new* config Arc (profiles built before that keep the old
   one; everything the runner drives uses the new one). `Bounds::lat_lon_opt()` was added for that check.
 - Wikidata translations are attached through a deferred provider registered by `translations()` (a `OnceLock`
@@ -861,7 +875,7 @@ p.run()?;
   `WithTags::tags` (OSM features have empty `base().tags`); `extract_from_zip` handles relative tmp dirs.
 - CLI (`crates/planetiler/src/main.rs`): `planetiler [task] [args]`, tasks as in `Main.java` (`openmaptiles` default,
   writing PMTiles unless an output is set; `custom`, `shortbread`, `*.yml` first arg, `example-*`, `overture`, `osm-qa`,
-  `verify`/`verify-schema`, `verify-mbtiles`, `verify-monaco`, `stats`, `compare`). Logging via `tracing-subscriber` (`RUST_LOG`), messages
+  `verify`/`verify-schema`, `verify-mbtiles`, `verify-monaco`, `stats`, `compare`, `version`). Logging via `tracing-subscriber`, messages
   written verbatim so progress-log ANSI colors render.
 - Examples: `planetiler_examples::<module>::{main(args), run(..)}` for `toilets_overlay`, `toilets_overlay_low_level_api`,
   `bike_route_overlay`, `osm_qa_tiles`, `admin_borders_overlay`, `parks_overlay`, `tram_route_overlay`,

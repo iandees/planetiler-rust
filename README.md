@@ -18,7 +18,7 @@ cargo build --release
 
 # download OpenStreetMap data for Monaco plus the ocean, lake and Natural Earth sources,
 # then build an OpenMapTiles basemap
-target/release/planetiler --download --area=monaco --output=data/monaco.pmtiles
+target/release/planetiler --area=monaco --output=data/monaco.pmtiles
 ```
 
 Drag `data/monaco.pmtiles` onto [pmtiles.io](https://pmtiles.io) to look at it. For a styled map, point a MapLibre
@@ -36,13 +36,13 @@ The default task builds an [OpenMapTiles](https://openmaptiles.org/) basemap.
 
 ```sh
 # any Geofabrik extract by name ("switzerland", "new-york", "planet", ...)
-target/release/planetiler --download --area=switzerland --output=data/switzerland.mbtiles
+target/release/planetiler --area=switzerland --output=data/switzerland.mbtiles
 
 # a .osm.pbf you already have
-target/release/planetiler --download --osm-path=path/to/region.osm.pbf --output=data/region.pmtiles
+target/release/planetiler --osm-path=path/to/region.osm.pbf --output=data/region.pmtiles
 
 # only part of the extract, a smaller zoom range, a few languages
-target/release/planetiler --download --area=germany --bounds=13.0,52.3,13.8,52.7 \
+target/release/planetiler --area=germany --bounds=13.0,52.3,13.8,52.7 \
   --maxzoom=12 --languages=en,de --output=data/berlin.pmtiles
 ```
 
@@ -77,8 +77,8 @@ layers:
 ```
 
 ```sh
-target/release/planetiler manholes.yml --download        # same as: custom --schema=manholes.yml
-target/release/planetiler shortbread --download --area=monaco
+target/release/planetiler manholes.yml                   # same as: custom --schema=manholes.yml
+target/release/planetiler shortbread --area=monaco
 ```
 
 Schemas can filter and transform features with [CEL](https://cel.dev) expressions, read shapefiles, GeoPackages
@@ -128,15 +128,15 @@ fn main() -> anyhow::Result<()> {
 }
 ```
 
-This compiles as `cargo run --release -p planetiler-examples --example readme_profile -- --download`.
+This compiles as `cargo run --release -p planetiler-examples --example readme_profile`.
 `crates/planetiler-examples` has complete examples (toilets, bike routes, parks, OSM QA tiles, Overture buildings)
-that you can also run from the CLI, e.g. `planetiler example-toilets --download`.
+that you can also run from the CLI, e.g. `planetiler example-toilets`.
 
 ## Inputs
 
 | Source | How to use it |
 |---|---|
-| OpenStreetMap `.osm.pbf` | `--area=<geofabrik name>` / `--osm-url=...` with `--download`, or `--osm-path=file.osm.pbf` |
+| OpenStreetMap `.osm.pbf` | `--area=<geofabrik name>` / `--osm-url=...`, or `--osm-path=file.osm.pbf` |
 | Shapefile (plain or zipped) | `type: shapefile` in YAML, `add_shapefile_source` in Rust |
 | GeoPackage | `type: geopackage` / `add_geopackage_source` |
 | GeoJSON (also newline-delimited) | `type: geojson` / `add_geojson_source` |
@@ -163,17 +163,19 @@ compression (smaller tiles, needs an MLT-capable client).
 
 ## Common options
 
-Options are `--key=value` (or `--key value`). `-` and `_` are interchangeable, and every option can also be set with a
-`PLANETILER_KEY=value` environment variable or in a `--config=file.properties` file. `planetiler --help` lists them
-all with their defaults.
+Options are `--key=value` (or `--key value`, and `--no-key` for `--key=false`), and `-` and `_` are interchangeable.
+`planetiler --help` shows the profiles and commands, and `planetiler <profile or command> --help` lists its options
+with their current values. An option that nothing reads, for example a typo, stops the run before it starts.
 
 | Option | Default | |
 |---|---|---|
-| `--download` | `false` | Download missing sources |
+| `--download` | `cached` | How to download missing sources: `cached`, `streaming`, `full` or `false` |
+| `--offline` | `false` | Don't download anything |
 | `--area` | `monaco` | Geofabrik extract to download (`planet` for the whole world) |
 | `--osm-path` | `data/sources/<area>.osm.pbf` | Local OSM input |
 | `--output` | `data/output.pmtiles` (OpenMapTiles) | Output archive |
-| `--force` | `false` | Overwrite the output and ignore disk/memory warnings |
+| `-f`, `--force` | `false` | Overwrite the output and ignore disk/memory warnings |
+| `-v`, `--verbose` / `-q`, `--quiet` | | Log more, or only problems and where the output went |
 | `--bounds` | whole input | `minlon,minlat,maxlon,maxlat` or `world` |
 | `--polygon` | | `.poly` file to limit output to |
 | `--minzoom` / `--maxzoom` | `0` / `14` | Zoom range (max 16) |
@@ -188,7 +190,26 @@ all with their defaults.
 | `--free-osm-after-read` | `false` | Delete inputs after reading to save disk (also `--free-<source>-after-read`) |
 | `--fetch-wikidata` | `false` | Fetch Wikidata name translations for more languages |
 
-Set `RUST_LOG=debug` for more logging.
+`RUST_LOG` (for example `RUST_LOG=debug`) overrides `--verbose` and `--quiet`.
+
+### Configuration sources
+
+Options come from these places, taking the first value found:
+
+1. Command-line arguments: `--threads=2`
+2. Environment variables: `PLANETILER_THREADS=2`
+3. The properties file named by `--config`: `threads=2`
+
+Reserve the `PLANETILER_` prefix for planetiler settings in container images and wrapper scripts. For example,
+`ENV PLANETILER_VERSION=0.11.2` sets the true/false `--version` option to an invalid value rather than choosing a
+release, so use a name like `TILE_BUILD_VERSION` for your own metadata. To print the installed version, run
+`planetiler version` or `planetiler --version`.
+
+### Scripts and long runs
+
+planetiler never prompts, and exits with a non-zero status if it fails. Logs go to stdout, without colors when that
+isn't a terminal (except on CI; `--color` and `NO_COLOR` override). Use `--quiet` to keep only warnings, errors and the
+line saying where the output went, and `--offline` to be sure nothing gets downloaded.
 
 ## How big a machine?
 
