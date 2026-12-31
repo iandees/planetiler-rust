@@ -4,19 +4,18 @@
 //! # Writing
 //!
 //! Each writing thread creates its own [`RenderedFeatureEncoder`] ([`FeatureGroup::new_rendered_feature_encoder`]) to
-//! serialize [`RenderedFeature`]s into a sort key and msgpack-encoded value, and its own sort writer
-//! ([`FeatureGroup::writer_for_thread`]). [`FeatureGroup::feature_writer`] bundles both into a [`FeatureWriter`], and
-//! [`process_and_write`] is the port of Java's `WorkerPipeline.processAndWrite` that wires a processing step into
-//! per-thread writers (inline or through a write queue).
+//! serialize [`RenderedFeature`]s into a sort key and msgpack-encoded value, and its own [`RunWriter`]
+//! ([`FeatureGroup::writer_for_thread`]), which sorts and stores them in runs. [`FeatureGroup::feature_writer`] bundles
+//! both into a [`FeatureWriter`], and [`process_and_write`] wires a processing step into per-thread writers.
 //!
 //! # Reading
 //!
-//! After all writers are dropped, [`FeatureGroup::prepare`] sorts the features once (it takes `&mut self` because
-//! sorting needs exclusive access to the sorter; when the group is shared in an `Arc` across a worker pipeline, drop
-//! the pipeline and use `Arc::get_mut` / `Arc::into_inner`). Then [`FeatureGroup::iter`] (or
-//! [`FeatureGroup::parallel_iterator`]) yields one [`TileFeatures`] per tile in tile order. `TileFeatures` own their
-//! encoded entries plus an `Arc` to the shared string tables and profile, so they are `Send + 'static` and can be
-//! handed to encoder threads that call [`TileFeatures::get_vector_tile`].
+//! After all writers are dropped, call [`FeatureGroup::prepare`] (it takes `&mut self` to guarantee that; when the
+//! group is shared in an `Arc` across a worker pipeline, drop the pipeline and use `Arc::get_mut` / `Arc::into_inner`).
+//! Then [`FeatureGroup::iter`] yields one [`TileFeatures`] per tile in tile order, or several threads can split the
+//! tiles with [`FeatureGroup::for_each_tile_range`] and each read ranges with [`FeatureGroup::tiles_in_range`].
+//! `TileFeatures` own their encoded entries plus an `Arc` to the shared string tables and profile, so they are
+//! `Send + 'static`.
 //!
 //! Limitation: layer names get compressed into a single byte, so only 256 unique layers are supported, and attribute
 //! keys into 100,000 values (see [`CommonStringEncoder`]).
@@ -29,9 +28,8 @@ use anyhow::Context;
 use hashbrown::HashMap;
 use tracing::error;
 
-use crate::collection::external_merge_sort::ExternalMergeSort;
-use crate::collection::feature_sort::{self, FeatureIter, FeatureSort, FeatureSortWriter};
 use crate::collection::sortable_feature::SortableFeature;
+use crate::collection::sorted_runs::{END_TILE, FeatureIter, RunWriter, SPAN_BYTES, SortedRuns, TileRange};
 use crate::config::planetiler_config::PlanetilerConfig;
 use crate::geo::geometry_exception::GeometryException;
 use crate::geo::geometry_type::GeometryType;
@@ -44,8 +42,7 @@ use crate::util::common_string_encoder::{AsByte, CommonStringEncoder};
 use crate::util::layer_attr_stats;
 use crate::value::{Tags, Value};
 use crate::vector_tile::{self, VectorGeometry, VectorTile};
-use crate::worker::work_queue::{WorkQueueReader, WorkQueueWriter};
-use crate::worker::worker::Worker;
+use crate::worker::work_queue::WorkQueueReader;
 use crate::worker::worker_pipeline::{Builder, WorkerPipeline};
 
 /// Number of bits the sort key gets packed into.
@@ -150,7 +147,7 @@ struct Shared {
 
 /// Groups rendered features by tile. See the [module docs](self).
 pub struct FeatureGroup {
-    sorter: Box<dyn FeatureSort>,
+    runs: SortedRuns,
     shared: Arc<Shared>,
     prepared: bool,
 }
@@ -163,16 +160,16 @@ struct StringEncoders {
 }
 
 impl FeatureGroup {
-    /// Returns a feature grouper backed by `sorter`.
+    /// Returns a feature grouper backed by `runs`.
     pub fn new(
-        sorter: Box<dyn FeatureSort>,
+        runs: SortedRuns,
         tile_order: TileOrder,
         profile: Arc<dyn Profile>,
         config: Arc<PlanetilerConfig>,
         stats: StatsRef,
     ) -> FeatureGroup {
         FeatureGroup {
-            sorter,
+            runs,
             shared: Arc::new(Shared {
                 profile,
                 config,
@@ -192,13 +189,13 @@ impl FeatureGroup {
         config: Arc<PlanetilerConfig>,
         stats: StatsRef,
     ) -> FeatureGroup {
-        Self::new(Box::new(feature_sort::new_in_memory()), tile_order, profile, config, stats)
+        Self::new(SortedRuns::in_memory(), tile_order, profile, config, stats)
     }
 
-    /// Returns a feature grouper that writes all elements to disk in chunks, sorts each chunk, then reads back in
-    /// order from those chunks. Suitable for making maps up to planet-scale.
+    /// Returns a feature grouper that writes all elements to disk in sorted runs, then reads back in order by merging
+    /// them. Suitable for making maps up to planet-scale.
     ///
-    /// When `reuse_existing` is true, skips clearing the temp directory so that a previously-sorted feature DB can be
+    /// When `reuse_existing` is true, skips clearing the temp directory so that a previously-written feature DB can be
     /// restored via [`FeatureGroup::init_from_manifest`].
     pub fn new_disk_backed(
         tile_order: TileOrder,
@@ -208,8 +205,8 @@ impl FeatureGroup {
         stats: StatsRef,
         reuse_existing: bool,
     ) -> anyhow::Result<FeatureGroup> {
-        let sorter = ExternalMergeSort::new(temp_dir, reuse_existing, &config, stats.clone())?;
-        Ok(Self::new(Box::new(sorter), tile_order, profile, config, stats))
+        let runs = SortedRuns::new(temp_dir, reuse_existing, &config)?;
+        Ok(Self::new(runs, tile_order, profile, config, stats))
     }
 
     /// Saves the string encoder tables to `path` so they can be restored via [`FeatureGroup::load_string_encoders`].
@@ -247,28 +244,39 @@ impl FeatureGroup {
         Ok(())
     }
 
-    /// Saves the sorted chunk manifest to `path` (only supported for disk-backed groups).
-    pub fn save_chunk_manifest(&self, path: &Path) -> anyhow::Result<()> {
-        self.sorter.save_manifest(path)
+    /// Saves the manifest of sorted runs to `path` (only supported for disk-backed groups).
+    pub fn save_run_manifest(&self, path: &Path) -> anyhow::Result<()> {
+        self.runs.save_manifest(path)
     }
 
-    /// Restores sorted chunks from a manifest written by [`FeatureGroup::save_chunk_manifest`].
+    /// Restores sorted runs from a manifest written by [`FeatureGroup::save_run_manifest`].
     pub fn init_from_manifest(&mut self, path: &Path) -> anyhow::Result<()> {
-        self.sorter.init_from_manifest(path)?;
+        self.runs.restore(path)?;
         self.prepared = true;
         Ok(())
     }
 
     pub fn num_features_written(&self) -> u64 {
-        self.sorter.num_features_written()
+        self.runs.num_features_written()
     }
 
     pub fn disk_usage_bytes(&self) -> u64 {
-        self.sorter.disk_usage_bytes()
+        self.runs.disk_usage_bytes()
     }
 
-    pub fn chunks_to_read(&self) -> usize {
-        self.sorter.chunks_to_read()
+    /// Number of sorted runs that readers merge.
+    pub fn num_runs(&self) -> usize {
+        self.runs.num_runs()
+    }
+
+    /// Total size of all features in bytes, as [`FeatureGroup::for_each_tile_range`] counts them.
+    pub fn total_bytes(&self) -> u64 {
+        self.runs.total_bytes()
+    }
+
+    /// Average number of bytes that reading a tile range reads beyond what it returns.
+    pub fn tile_range_read_overhead_bytes(&self) -> u64 {
+        (self.runs.num_runs() * SPAN_BYTES) as u64
     }
 
     /// The config this group was created with.
@@ -286,21 +294,22 @@ impl FeatureGroup {
         }
     }
 
-    /// Returns a new sort writer for a single thread.
-    pub fn writer_for_thread(&self) -> anyhow::Result<Box<dyn FeatureSortWriter + '_>> {
-        self.sorter.writer_for_thread()
+    /// Returns a new run writer for a single thread.
+    pub fn writer_for_thread(&self) -> anyhow::Result<RunWriter<'_>> {
+        anyhow::ensure!(!self.prepared, "Cannot write after preparing for reading");
+        Ok(self.runs.writer_for_thread())
     }
 
-    /// Returns an encoder and sort writer for a single thread, to write rendered features with
+    /// Returns an encoder and run writer for a single thread, to write rendered features with
     /// [`FeatureWriter::write`].
     pub fn feature_writer(&self) -> anyhow::Result<FeatureWriter<'_>> {
         Ok(FeatureWriter { encoder: self.new_rendered_feature_encoder(), writer: self.writer_for_thread()? })
     }
 
-    /// Sorts features to prepare for grouping after all features have been written. Does nothing if already sorted.
+    /// Prepares for reading after all features have been written.
     pub fn prepare(&mut self) -> anyhow::Result<()> {
         if !self.prepared {
-            self.sorter.sort()?;
+            self.runs.log_runs();
             self.prepared = true;
         }
         Ok(())
@@ -311,7 +320,7 @@ impl FeatureGroup {
         self.prepared
     }
 
-    /// Sorts features if needed, then returns an iterator over the features in each tile, in tile order.
+    /// Prepares if needed, then returns an iterator over the features in each tile, in tile order.
     pub fn iter(&mut self) -> anyhow::Result<TileFeaturesIter> {
         self.prepare()?;
         self.iter_prepared()
@@ -319,16 +328,20 @@ impl FeatureGroup {
 
     /// Returns an iterator over the features in each tile; fails if [`FeatureGroup::prepare`] has not been called.
     pub fn iter_prepared(&self) -> anyhow::Result<TileFeaturesIter> {
-        anyhow::ensure!(self.prepared, "FeatureGroup::prepare must be called before iterating");
-        Ok(TileFeaturesIter::new(self.shared.clone(), self.sorter.iterator(0, 1)?, None))
+        self.tiles_in_range(0, END_TILE)
     }
 
-    /// Reads features using `threads` parallel threads and merges them into a sorted iterator of tiles. Call
-    /// [`TileFeaturesIter::join`] when done to wait for the reader threads.
-    pub fn parallel_iterator(&mut self, threads: usize) -> anyhow::Result<TileFeaturesIter> {
-        self.prepare()?;
-        let par = self.sorter.parallel_iterator(self.shared.stats.clone(), threads)?;
-        Ok(TileFeaturesIter::new(self.shared.clone(), par.iterator, Some(par.reader)))
+    /// Returns the tiles with tile IDs (from the [`TileOrder`]) in `[start_tile, end_tile)` in order. Several threads
+    /// can read separate ranges at the same time.
+    pub fn tiles_in_range(&self, start_tile: u64, end_tile: u64) -> anyhow::Result<TileFeaturesIter> {
+        anyhow::ensure!(self.prepared, "FeatureGroup::prepare must be called before iterating");
+        Ok(TileFeaturesIter::new(self.shared.clone(), self.runs.iterator(start_tile, end_tile)))
+    }
+
+    /// Splits all tiles into consecutive ranges of whole tiles holding about `target_bytes` of features each, in tile
+    /// order, for [`FeatureGroup::tiles_in_range`] to read, until `consumer` returns false.
+    pub fn for_each_tile_range(&self, target_bytes: u64, consumer: impl FnMut(TileRange) -> bool) {
+        self.runs.for_each_tile_range(target_bytes, consumer);
     }
 }
 
@@ -641,10 +654,10 @@ impl crate::util::file_utils::DiskBacked for FeatureGroup {
     }
 }
 
-/// Encodes rendered features and writes them to a per-thread sort writer.
+/// Encodes rendered features and writes them to a per-thread run writer.
 pub struct FeatureWriter<'a> {
     encoder: RenderedFeatureEncoder,
-    writer: Box<dyn FeatureSortWriter + 'a>,
+    writer: RunWriter<'a>,
 }
 
 impl FeatureWriter<'_> {
@@ -666,8 +679,7 @@ impl FeatureWriter<'_> {
     }
 }
 
-/// Destination for encoded features in [`process_and_write`]: either a sort writer (inline writes) or a queue to
-/// writer threads.
+/// Destination for encoded features in [`process_and_write`].
 pub trait FeatureSink {
     fn accept_parts(&mut self, key: i64, value: &[u8]) -> anyhow::Result<()>;
 
@@ -678,18 +690,10 @@ pub trait FeatureSink {
     }
 }
 
-impl FeatureSink for Box<dyn FeatureSortWriter + '_> {
+impl FeatureSink for RunWriter<'_> {
     #[inline]
     fn accept_parts(&mut self, key: i64, value: &[u8]) -> anyhow::Result<()> {
-        FeatureSortWriter::accept_parts(&mut **self, key, value)
-    }
-}
-
-impl FeatureSink for WorkQueueWriter<SortableFeature> {
-    #[inline]
-    fn accept_parts(&mut self, key: i64, value: &[u8]) -> anyhow::Result<()> {
-        self.accept(SortableFeature::new(key, value.to_vec()));
-        Ok(())
+        RunWriter::accept_parts(self, key, value)
     }
 }
 
@@ -700,18 +704,15 @@ impl FeatureSink for Vec<SortableFeature> {
     }
 }
 
-/// Port of Java's `WorkerPipeline.Builder.processAndWrite`: runs `handler` in `process_threads` threads and, when
-/// `inline_writes` is true, writes features to temp storage directly from the process threads, or when false sends
-/// them through a queue to `write_threads` writer threads.
+/// Port of Java's `WorkerPipeline.Builder.sinkTo` use for processing features: runs `handler` in `process_threads`
+/// threads, each writing its features straight to its own run writer (upstream #1754 removed the writer threads).
 ///
 /// `handler` receives the input items and a [`FeatureSink`]; create a [`RenderedFeatureEncoder`] per thread with
 /// `group.new_rendered_feature_encoder()` and call [`FeatureSink::write`]. After the returned pipeline finishes, drop
 /// it so `group` is uniquely owned again before calling [`FeatureGroup::prepare`].
 pub fn process_and_write<O, F>(
     builder: Builder<O>,
-    inline_writes: bool,
     process_threads: usize,
-    write_threads: usize,
     group: Arc<FeatureGroup>,
     handler: F,
 ) -> WorkerPipeline
@@ -719,26 +720,11 @@ where
     O: Send + 'static,
     F: Fn(&mut WorkQueueReader<O>, &mut dyn FeatureSink) -> anyhow::Result<()> + Send + Sync + 'static,
 {
-    if inline_writes {
-        builder.sink_to("process", process_threads, move |prev| {
-            let mut writer = group.writer_for_thread()?;
-            handler(prev, &mut writer)?;
-            writer.close()
-        })
-    } else {
-        builder
-            .add_worker("process", process_threads, move |prev, next: &mut WorkQueueWriter<SortableFeature>| {
-                handler(prev, next)
-            })
-            .add_buffer_batched("write_queue", 50_000, 1_000)
-            .sink_to("write", write_threads, move |prev| {
-                let mut writer = group.writer_for_thread()?;
-                for item in prev {
-                    writer.accept(item)?;
-                }
-                writer.close()
-            })
-    }
+    builder.sink_to("process", process_threads, move |prev| {
+        let mut writer = group.writer_for_thread()?;
+        handler(prev, &mut writer)?;
+        writer.close()
+    })
 }
 
 /// Iterator over the features in each tile, in tile order.
@@ -746,26 +732,12 @@ pub struct TileFeaturesIter {
     shared: Arc<Shared>,
     entries: FeatureIter,
     pending: Option<SortableFeature>,
-    reader: Option<Worker>,
 }
 
 impl TileFeaturesIter {
-    fn new(shared: Arc<Shared>, mut entries: FeatureIter, reader: Option<Worker>) -> TileFeaturesIter {
+    fn new(shared: Arc<Shared>, mut entries: FeatureIter) -> TileFeaturesIter {
         let pending = entries.next();
-        TileFeaturesIter { shared, entries, pending, reader }
-    }
-
-    /// The parallel reader threads (from [`FeatureGroup::parallel_iterator`]), if any, so progress logs can report
-    /// them.
-    pub fn reader(&self) -> Option<&Worker> {
-        self.reader.as_ref()
-    }
-
-    /// Waits for any parallel reader threads to finish, returning an error if one failed.
-    pub fn join(self) -> anyhow::Result<()> {
-        let TileFeaturesIter { entries, reader, .. } = self;
-        drop(entries);
-        reader.map_or(Ok(()), |reader| reader.await_done())
+        TileFeaturesIter { shared, entries, pending }
     }
 }
 
@@ -1214,11 +1186,16 @@ mod tests {
             Self::decode_tiles(self.features.iter().unwrap())
         }
 
+        /// Reads each tile range separately, like the archive writer's encoder threads.
         fn get_features_parallel(&mut self) -> Decoded {
-            let mut iter = self.features.parallel_iterator(2).unwrap();
-            let result = Self::decode_tiles(iter.by_ref());
-            iter.join().unwrap();
-            result
+            self.features.prepare().unwrap();
+            let features = &self.features;
+            let mut ranges = Vec::new();
+            features.for_each_tile_range(1, |range| {
+                ranges.push(range);
+                true
+            });
+            Self::decode_tiles(ranges.iter().flat_map(|r| features.tiles_in_range(r.start_tile, r.end_tile).unwrap()))
         }
     }
 
@@ -1748,15 +1725,13 @@ mod tests {
     #[test]
     fn test_feature_writer_and_process_and_write() {
         use crate::worker::worker_pipeline::WorkerPipeline;
-        for inline in [true, false] {
+        {
             let group =
                 Arc::new(FeatureGroup::new_in_memory(TileOrder::Tms, Arc::new(NullProfile), config(), in_memory()));
             let g2 = group.clone();
             let pipeline = process_and_write(
                 WorkerPipeline::start("test", in_memory()).read_from_tiny("read", vec![1u64, 2, 3]),
-                inline,
                 2,
-                1,
                 group.clone(),
                 move |prev, next| {
                     let mut encoder = g2.new_rendered_feature_encoder();
@@ -1794,7 +1769,7 @@ mod tests {
                 }
             };
             let tiles: Vec<u64> = group.iter().unwrap().map(|t| t.tile_coord().encoded).collect();
-            assert_eq!(vec![1, 2, 3], tiles, "inline={inline}");
+            assert_eq!(vec![1, 2, 3], tiles);
         }
 
         let group = FeatureGroup::new_in_memory(TileOrder::Tms, Arc::new(NullProfile), config(), in_memory());
@@ -1846,10 +1821,10 @@ mod tests {
         }
         disk.prepare().unwrap();
         disk.save_string_encoders(&strings_path).unwrap();
-        disk.save_chunk_manifest(&manifest_path).unwrap();
+        disk.save_run_manifest(&manifest_path).unwrap();
         let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&strings_path).unwrap()).unwrap();
         assert_eq!(serde_json::json!({"layerStrings": ["mylayer"], "valueStrings": ["k"]}), json);
-        // keep `disk` alive: dropping a non-reused ExternalMergeSort deletes its chunk files
+        // keep `disk` alive: dropping a non-reused group deletes its run files
 
         let mut reused = FeatureGroup::new_disk_backed(
             TileOrder::Tms,
@@ -1906,8 +1881,6 @@ mod tests {
         let tiles: Vec<(u64, u64)> =
             disk.iter().unwrap().map(|t| (t.tile_coord().encoded, t.num_features_to_emit())).collect();
         assert_eq!(vec![(1, 2), (2, 1), (3, 1)], tiles);
-        let mut par = disk.parallel_iterator(2).unwrap();
-        assert_eq!(3, par.by_ref().count());
-        par.join().unwrap();
+        assert_eq!(1, disk.tiles_in_range(2, 3).unwrap().count());
     }
 }

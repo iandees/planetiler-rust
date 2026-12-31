@@ -844,6 +844,6 @@ fn test_define_required_arg() {
 
 #[test]
 fn set_planetiler_config_from_other_planetiler_config() {
-    let root = build_root_context(&args(&[]), &tags! {"mmap" => "${ args.threads < 1 }"}).unwrap();
-    assert!(root.config().mmap_temp_storage);
+    let root = build_root_context(&args(&[]), &tags! {"compress" => "${ args.threads < 1 }"}).unwrap();
+    assert!(!root.config().compress_temp_storage);
 }

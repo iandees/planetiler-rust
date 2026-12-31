@@ -19,8 +19,8 @@ pub struct PlanetilerConfig {
     pub arguments: Arguments,
     pub bounds: Bounds,
     pub threads: usize,
-    pub feature_write_threads: usize,
     pub feature_process_threads: usize,
+    /// Threads decoding simple (non-OSM) sources; upstream #1754 removed its other use, reading temp features.
     pub feature_read_threads: usize,
     pub tile_write_threads: usize,
     pub log_interval: Duration,
@@ -30,8 +30,7 @@ pub struct PlanetilerConfig {
     pub force: bool,
     pub append: bool,
     pub compress_temp_storage: bool,
-    pub mmap_temp_storage: bool,
-    pub sort_max_readers: usize,
+    pub features_in_memory: bool,
     pub sort_max_writers: usize,
     pub node_map_type: String,
     pub node_map_storage: String,
@@ -121,23 +120,22 @@ impl PlanetilerConfig {
             false,
         );
         let threads = arguments.threads()?;
-        // defaults: <48 cpus=1 writer, 48-80=2 writers, 80-112=3 writers, 112-144=4 writers, ...
-        let default_write_threads = if parallel_temp_io { 1 } else { 1.max((threads as i32 - 16) / 32 + 1) };
-        let feature_write_threads = to_usize(
-            arguments.get_integer(
-                "write_threads",
-                "number of threads to use when writing temp features",
-                default_write_threads,
-            )?,
-            "write_threads",
-        )?;
-        let default_process_threads =
-            1.max(if threads < 8 { threads as i32 } else { threads as i32 - feature_write_threads as i32 });
+        // upstream #1754 removed the sort stage and the threads that wrote and read temp features
+        let process_threads_write = "each process thread writes its own temp features";
+        for (key, reason) in [
+            ("write_threads", process_threads_write),
+            ("mmap_temp", "temp feature files are always memory-mapped to read them"),
+            ("sort_max_readers", "there is no sort stage anymore"),
+        ] {
+            if arguments.get_arg(key).is_some() {
+                tracing::warn!("Option {key} is deprecated and does nothing: {reason}");
+            }
+        }
         let feature_process_threads = to_usize(
             arguments.get_integer(
                 "process_threads",
                 "number of threads to use when processing input features",
-                default_process_threads,
+                threads as i32,
             )?,
             "process_threads",
         )?;
@@ -178,7 +176,7 @@ impl PlanetilerConfig {
         let feature_read_threads = to_usize(
             arguments.get_integer(
                 "feature_read_threads",
-                "number of threads to use when reading features at tile write time",
+                "number of threads to use when reading source files",
                 if threads < 32 { 1 } else { 2 },
             )?,
             "feature_read_threads",
@@ -203,21 +201,16 @@ impl PlanetilerConfig {
             "compress temporary feature storage (uses more CPU, but less disk space)",
             false,
         );
-        let mmap_temp_storage = arguments.get_boolean("mmap_temp", "use memory-mapped IO for temp feature files", true);
-        let default_sort = if parallel_temp_io { feature_process_threads as i32 } else { 6 };
-        let sort_max_readers = to_usize(
-            arguments.get_integer(
-                "sort_max_readers",
-                "maximum number of concurrent read threads to use when sorting chunks",
-                default_sort,
-            )?,
-            "sort_max_readers",
-        )?;
+        let features_in_memory = arguments.get_boolean(
+            "features_in_memory",
+            "hold all rendered features in memory instead of temp files (needs enough memory for all of them)",
+            false,
+        );
         let sort_max_writers = to_usize(
             arguments.get_integer(
                 "sort_max_writers",
-                "maximum number of concurrent write threads to use when sorting chunks",
-                default_sort,
+                "maximum number of threads writing temp feature files at the same time, unless --parallel-tmp-io is set",
+                if parallel_temp_io { feature_process_threads as i32 } else { 6 },
             )?,
             "sort_max_writers",
         )?;
@@ -440,7 +433,6 @@ impl PlanetilerConfig {
             arguments: arguments.clone(),
             bounds,
             threads,
-            feature_write_threads,
             feature_process_threads,
             feature_read_threads,
             tile_write_threads,
@@ -451,8 +443,7 @@ impl PlanetilerConfig {
             force,
             append,
             compress_temp_storage,
-            mmap_temp_storage,
-            sort_max_readers,
+            features_in_memory,
             sort_max_writers,
             node_map_type,
             node_map_storage,
@@ -587,8 +578,7 @@ mod tests {
         assert_eq!(PathBuf::from("/tmp/x"), config.tmp_dir);
         assert_eq!(PathBuf::from("/tmp/tile_weights.tsv.gz"), config.tile_weights);
         assert_eq!(16, config.threads);
-        assert_eq!(1, config.feature_write_threads);
-        assert_eq!(15, config.feature_process_threads);
+        assert_eq!(16, config.feature_process_threads);
         assert_eq!(1_000_000.0, config.download_max_bandwidth);
         assert!(config.mlt_fsst && config.mlt_fast_pfor);
         assert_eq!(Some(false), config.color);
