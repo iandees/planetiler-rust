@@ -586,13 +586,9 @@ reader.close();                            // drops node locations / relation in
 `OsmReader::estimate_node_location_usage[_str]`, `estimate_multipolygon_geometry_usage[_str]` (return
 `ResourceUsage`), `osm_reader::{can_be_line, can_be_polygon}`.
 
-- Pass 1: with a parallel-write node map (`array`) each of `threads<8 ? threads : threads-1` workers decodes and
-  processes its own blocks. With a sequential map (`sparsearray`, `sortedtable`; the default) `threads-2` parse
-  threads decode blocks, **call `preprocess_osm_node` and encode node locations in parallel** (Java does both on the
-  single writer thread; ordering vs. ways is preserved because the writer consumes blocks in order) and hand
-  `(id, location)` pairs plus the remaining elements over a per-block channel to the single writer thread. Up to
-  `8 * parse threads` parsed blocks can wait for the writer (a slow block at the head no longer stalls the reader),
-  and mmap append stores write through a background I/O thread (`util::async_file_writer`).
+- Pass 1: each of `threads<8 ? threads : threads-1` workers decodes and processes its own blocks, writing node
+  locations in parallel (upstream #1763: every node map takes parallel writes, so the separate parse-thread /
+  single-writer pipeline that sequential maps needed is gone).
   Profile panics in `preprocess_*`/`process_feature`/`finish` are caught and logged like Java exceptions.
 - Relation info (`HashMap<i64, Arc<dyn OsmRelationInfo>>`, last info per relation wins like Java), way->relation and
   relation->parent memberships (sorted `Vec<(i64, i64)>`, role id in the top 16 bits) and the roaring set of
@@ -620,6 +616,23 @@ reader.close();                            // drops node locations / relation in
 - Benchmarks: `cargo run --release -p planetiler-benchmarks --bin benchmark_osm_reader -- --osm_path=... 
   --profile=null|emit` and `java -cp planetiler-dist-*-with-deps.jar bench/java/BenchmarkOsmReader.java
   --osm_path=... --profile=null|emit` (same profiles, same storage defaults, print `RESULT pass1/pass2` wall/CPU).
+
+Node maps (`collection::long_long_map`; upstream #1763, #1765, #1766, #1767, #1769):
+
+- `compact` (default, `compact_long_long_map`, `compact_block`, `page_store`) replaces `sparsearray` and `sortedtable`,
+  which now map to it with a warning. The on-disk/in-memory block format is Java's.
+- Java's `Writer.newBlock()`/`BlockWriter` is `LongLongMapWriter::finish_block`. `finish()` reports the errors of the
+  final flush (Java `close()` throwing).
+- Java's `newReader()` is `get_cached(key, &mut ReadCache)`, so a cache doesn't borrow its map: `NodeLocations` keeps
+  one behind an uncontended lock and falls back to the uncached `get` if another thread holds it. Each cache has up to
+  4096 decoded blocks (2 MB); Java's extra cap of 1/256 of the heap has no Rust equivalent.
+- The memory-mapped `array` map keeps writing through shared mappings of a sparse file, so #1766's windowed positional
+  writes were not ported. Its `MADV_WILLNEED` prefetch of way nodes in pass 2 was.
+- `ram` array segments are zeroed allocations, so only the pages that get written use memory. `direct` is one anonymous
+  `memmap2` mapping in huge pages on Linux (#1769) and the same as `ram` elsewhere; Java's `ByteBuffer`-to-`long[]`
+  change and `-XX:MaxDirectMemorySize` accounting are JVM-only.
+- #1767 (`TileSlices`) needed no change: `render::tiled_geometry` already slices into vectors indexed by tile x/y.
+  #1757 (FFM) is JVM-only.
 
 ### Archive writer notes (TileArchiveWriter)
 

@@ -129,7 +129,7 @@ fn test_osm_point_skip_pass1() {
             let reader = OsmReader::new_in_memory_multipolygons(
                 "osm",
                 osm_elements_block_source(&elements),
-                Arc::from(long_long_map::new_in_memory_sorted_table()),
+                Arc::from(long_long_map::new_in_memory()),
                 ctx.profile_arc.clone(),
                 InMemoryStats::arc(),
             );

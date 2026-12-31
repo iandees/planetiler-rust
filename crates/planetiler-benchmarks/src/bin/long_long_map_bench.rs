@@ -4,7 +4,7 @@
 //! reads per second.
 //!
 //! Usage: `long_long_map_bench <type> <storage> <entries> <readers> [madvise=true]`, for example
-//! `cargo run --release -p planetiler-benchmarks --bin long_long_map_bench -- sparsearray mmap 500000000 8`.
+//! `cargo run --release -p planetiler-benchmarks --bin long_long_map_bench -- compact mmap 500000000 8`.
 //!
 //! The output lines (`Loaded ...`, `Storage: ...`, `RAM: ...`, `Read ...` and the final tab-separated summary) match
 //! the Java benchmark so results can be compared directly. Periodic progress lines are a simplified version of
@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
-use planetiler_core::collection::long_long_map::{self, LongLongMap};
+use planetiler_core::collection::long_long_map::{self, LongLongMap, ReadCache};
 
 /// Java `Format.numeric`/`Format.storage` (unpadded).
 fn format_with_suffixes(value: f64, suffixes: &[(u64, &str)]) -> String {
@@ -169,10 +169,11 @@ fn main() -> anyhow::Result<()> {
             let mut random = Rng::new(rnum as u64);
             let counter = &counters[rnum].0;
             let mut sum: i64 = 0;
+            let mut cache = ReadCache::default();
             loop {
                 counter.fetch_add(1, Ordering::Relaxed);
                 let key = 1 + (random.next_u64() >> 1) % entries;
-                let value = map.get(key as i64);
+                let value = map.get_cached(key as i64, &mut cache);
                 debug_assert_eq!(key as i64 + 1, value, "{key} value was {value}");
                 sum = sum.wrapping_add(value);
                 std::hint::black_box(sum);
