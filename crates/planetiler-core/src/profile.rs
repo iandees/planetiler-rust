@@ -48,6 +48,14 @@ pub trait Profile: Send + Sync {
     /// Allows the profile to extract any information it needs from a way during the first pass through OSM elements.
     fn preprocess_osm_way(&self, _way: &Way) {}
 
+    /// Return true to pass OSM nodes that have no tags as points to [`Profile::process_feature`].
+    ///
+    /// Most OSM nodes are untagged vertices of ways, so by default they are skipped and the profile only sees nodes
+    /// with at least one tag. Ways and relations still get the locations of their untagged nodes either way.
+    fn process_untagged_osm_nodes(&self) -> bool {
+        false
+    }
+
     /// Return true for this way to participate in way splitting at intersections. Profiles then ask for the split
     /// way instead of the full one using [`FeatureCollector::split_line`].
     fn split_osm_way_at_intersections(&self, _way: &Way) -> bool {
@@ -189,6 +197,9 @@ impl<P: Profile + ?Sized> Profile for Arc<P> {
     }
     fn preprocess_osm_way(&self, way: &Way) {
         (**self).preprocess_osm_way(way)
+    }
+    fn process_untagged_osm_nodes(&self) -> bool {
+        (**self).process_untagged_osm_nodes()
     }
     fn split_osm_way_at_intersections(&self, way: &Way) -> bool {
         (**self).split_osm_way_at_intersections(way)

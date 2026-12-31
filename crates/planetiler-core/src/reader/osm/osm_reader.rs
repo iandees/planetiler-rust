@@ -810,6 +810,7 @@ impl OsmReader {
         let write_threads = config.feature_write_threads;
         let process_threads = config.feature_process_threads;
         let split_way_multiplier = get_split_way_multiplier(inner.max_way_id.load(Ordering::Relaxed));
+        let process_untagged_nodes = inner.profile.process_untagged_osm_nodes();
         let blocks_processed = Counter::new_multi_thread_counter();
         // track relation count separately because they get enqueued onto the distributor near the end
         let relations_processed = Counter::new_multi_thread_counter();
@@ -884,9 +885,11 @@ impl OsmReader {
                         match element {
                             OsmElement::Node(node) => {
                                 phaser.arrive(Phase::Nodes)?;
-                                let id = node.id;
-                                let feature = node_feature(node, node_locations.name.clone());
-                                inner.render(&factory, &renderer, &feature, &emitter, "Node", id);
+                                if process_untagged_nodes || !node.tags.is_empty() {
+                                    let id = node.id;
+                                    let feature = node_feature(node, node_locations.name.clone());
+                                    inner.render(&factory, &renderer, &feature, &emitter, "Node", id);
+                                }
                             }
                             OsmElement::Way(way) => {
                                 phaser.arrive(Phase::Ways)?;
