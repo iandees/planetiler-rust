@@ -24,6 +24,8 @@ pub struct ConfiguredSource {
     pub source_type: DataSourceType,
     /// Where the source file is (or will be downloaded to).
     pub local_path: PathBuf,
+    /// True if the schema sets `local_path`, rather than it being where `url` gets downloaded to.
+    pub local_path_is_set: bool,
     pub url: Option<String>,
     pub projection: Option<String>,
 }
@@ -63,6 +65,7 @@ pub fn configure_source(sources_dir: &Path, source: &Source) -> Result<Configure
         id: source.id.clone(),
         source_type: source.source_type,
         local_path,
+        local_path_is_set: source.local_path.is_some(),
         url: source.url.clone(),
         projection: source.projection.clone(),
     })
@@ -102,14 +105,28 @@ pub fn add_source(planetiler: &mut Planetiler, source: &ConfiguredSource) -> any
     Ok(())
 }
 
+/// Returns the area of an OSM source that gets downloaded from Geofabrik.
+fn geofabrik_extract(source: &ConfiguredSource) -> Option<&str> {
+    let url = source.url.as_deref()?;
+    url.strip_prefix("geofabrik:").filter(|_| source.source_type == DataSourceType::Osm && !source.local_path_is_set)
+}
+
 /// Builds a [`Planetiler`] runner for a configured map (everything `ConfiguredMapMain.main` does before `run()`).
 pub fn create_planetiler(map: &ConfiguredMap) -> anyhow::Result<Planetiler> {
     let mut planetiler = Planetiler::create(map.root.arguments().clone())?;
     planetiler.set_profile_arc(map.profile.clone());
+    // With one Geofabrik extract, --area picks another one, like for the built-in profiles.
+    let extracts = map.sources.iter().filter(|source| geofabrik_extract(source).is_some()).count();
+    let area_is_set = map.root.arguments().contains("area");
     for source in &map.sources {
-        add_source(&mut planetiler, source)?;
+        match geofabrik_extract(source) {
+            Some(area) if extracts == 1 && area_is_set => {
+                planetiler.add_osm_source_for_area(&source.id, Path::new("data").join("sources"), area)?;
+            }
+            _ => add_source(&mut planetiler, source)?,
+        }
     }
-    planetiler.overwrite_output(Path::new("data").join("output.mbtiles"))?;
+    planetiler.overwrite_output(Path::new("data").join("output.pmtiles"))?;
     Ok(planetiler)
 }
 

@@ -336,7 +336,11 @@ impl TileArchiveConfig {
         }
         let ext =
             path.map(file_name).and_then(|p| p.rfind('.').map(|i| p[i + 1..].to_string())).filter(|e| !e.is_empty());
-        Err(anyhow!("Unsupported format {} from {uri}", ext.as_deref().unwrap_or("null")))
+        let problem = match &ext {
+            None => format!("Unknown tile archive format for {uri}"),
+            Some(ext) => format!("Unknown tile archive format .{ext} in {uri}"),
+        };
+        Err(anyhow!("{problem}: use .pmtiles, .mbtiles or a directory ending in /"))
     }
 
     /// Returns the local path on disk that this archive reads/writes to, or `None` if it is not on disk.

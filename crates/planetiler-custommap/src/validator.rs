@@ -84,6 +84,12 @@ impl<W: Write> SchemaValidator<W> {
     fn load_and_validate(&self, paths_to_watch: &mut BTreeSet<PathBuf>) -> anyhow::Result<ValidationResult> {
         paths_to_watch.insert(self.schema_path.clone());
         let schema = SchemaConfig::load(&self.schema_path)?;
+        if schema.examples.is_some() && schema.layers.as_ref().is_none_or(Vec::is_empty) {
+            anyhow::bail!(
+                "{} only has examples, pass the schema they test instead: planetiler verify <schema.yml>",
+                self.schema_path.display()
+            );
+        }
         // examples can either be embedded in the yaml file, or referenced
         let spec = match examples_for(&schema, &self.schema_path) {
             Examples::File(path) => {

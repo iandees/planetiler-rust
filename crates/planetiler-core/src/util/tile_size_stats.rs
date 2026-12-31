@@ -48,14 +48,22 @@ pub fn main<S: AsRef<str>>(args: &[S]) -> anyhow::Result<()> {
     use crate::util::tile_weights::TileWeights;
     use crate::util::tileset_summary_statistics::TilesetSummaryStatistics;
 
-    let arguments = Arguments::from_args_or_config_file(args)?;
+    // `stats archive.pmtiles` is a shortcut for `stats --input=archive.pmtiles`
+    let mut args: Vec<String> = args.iter().map(|a| a.as_ref().to_string()).collect();
+    if let Some(first) = args.first_mut()
+        && !first.starts_with('-')
+        && !first.contains('=')
+    {
+        *first = format!("--input={first}");
+    }
+    let arguments = Arguments::from_args_or_config_file(&args)?;
     let config = PlanetilerConfig::from(&arguments)?;
     crate::util::log_util::configure_verbosity(&arguments);
     let stats = crate::stats::stats::in_memory();
     let download = arguments.get_boolean("download_osm_tile_weights|download", "download OSM tile weights file", false);
     if arguments.help_requested() {
         print!(
-            "Usage: stats --input=<archive> [--output=<file.tsv.gz>]\n\n  --input   archive to read\n  --output  \
+            "Usage: stats <archive> [--output=<file.tsv.gz>]\n\n  --input   archive to read\n  --output  \
              where to write tile size statistics (default: next to the input)\n\n{}",
             arguments.options_help()
         );
