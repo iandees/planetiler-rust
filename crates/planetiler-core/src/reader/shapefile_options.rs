@@ -13,6 +13,9 @@ pub struct ShapefileOptions {
     /// Leave out attributes with an empty string value so they read as null, since a `.dbf` file can't store null
     /// text.
     pub empty_strings_as_null: bool,
+    /// Charset of `.dbf` text (a name like `UTF-8` or `windows-1251`), overriding the one the shapefile's `.cpg` file
+    /// names, or `None` to use the `.cpg` file (ISO-8859-1 without one).
+    pub charset: Option<String>,
 }
 
 impl Default for ShapefileOptions {
@@ -22,6 +25,7 @@ impl Default for ShapefileOptions {
             glob_pattern: "*.shp".to_string(),
             lowercase_attribute_names: false,
             empty_strings_as_null: false,
+            charset: None,
         }
     }
 }
@@ -48,6 +52,12 @@ impl ShapefileOptions {
     /// Returns a copy of these options with `empty_strings_as_null` set.
     pub fn with_empty_strings_as_null(mut self, empty_strings_as_null: bool) -> Self {
         self.empty_strings_as_null = empty_strings_as_null;
+        self
+    }
+
+    /// Returns a copy of these options with the `.dbf` charset overridden (`None` to use the `.cpg` file).
+    pub fn with_charset(mut self, charset: Option<&str>) -> Self {
+        self.charset = charset.map(str::to_string);
         self
     }
 }

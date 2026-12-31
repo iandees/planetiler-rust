@@ -7,6 +7,9 @@
 //! are only variable bytes after a header word); longer FastPFOR candidates are materialized into a reused buffer
 //! and sized by [`fastpfor::encoded_size`] without packing. Only the chosen candidate is encoded, straight into the
 //! output. The bytes are the same (`integer_encoder_reference` keeps the straight port for differential tests).
+//!
+//! When FastPFOR is requested, Java also encodes each int stream with varints and keeps whichever is smaller (the
+//! stream header records the technique used).
 
 use std::cell::RefCell;
 
@@ -28,6 +31,8 @@ pub struct IntegerEncodingResult {
     /// If rle or delta-rle encoding is used, otherwise can be ignored
     pub num_runs: u32,
     pub physical_level_encoded_values_length: u32,
+    /// The physical technique chosen for this stream.
+    pub physical_level_technique: PhysicalLevelTechnique,
 }
 
 thread_local! {
@@ -97,6 +102,8 @@ struct Choice {
     delta_runs: u32,
     /// Encoded size in bytes.
     size: usize,
+    /// Whether FastPFOR (rather than varint) is the physical technique.
+    fast_pfor: bool,
 }
 
 /// Writes the values of candidate `kind` (transformed, before the physical encoding) to `buf`.
@@ -140,51 +147,50 @@ fn materialize(kind: Kind, values: &[i32], signed: bool, buf: &mut Vec<u32>) {
 }
 
 /// `IntegerEncoder.encodeInt` with `IntegerEncodingOption.AUTO`: picks the smallest of plain, delta, RLE and
-/// delta-RLE (forcing RLE for constant streams).
+/// delta-RLE (forcing RLE for constant streams). With `fast_pfor` this is done for FastPFOR and for varints, and the
+/// varint encoding is used if it is strictly smaller.
 fn choose(values: &[i32], fast_pfor: bool, signed: bool) -> Choice {
-    choose_below(values, fast_pfor, signed, usize::MAX).expect("no budget")
-}
-
-/// [`choose`], but gives up (`None`) as soon as every candidate is known to need at least `budget` bytes.
-fn choose_below(values: &[i32], fast_pfor: bool, signed: bool, budget: usize) -> Option<Choice> {
     let n = values.len();
-    // The partial varint sums only grow, and they bound the final sizes from below: exactly for varints, and for
-    // FastPFOR when every candidate is shorter than a block (`4 + 4 * ceil(sum / 4)` bytes), i.e. fewer than 128
-    // values (the RLE candidates have up to `2 * n`).
-    let can_give_up = budget != usize::MAX && (!fast_pfor || n < FAST_PFOR_BLOCK / 2);
-    let (plain, delta, rle, delta_rle, runs, delta_runs) =
-        if can_give_up { varint_sizes_bounded(values, signed, budget)? } else { varint_sizes(values, signed) };
+    let (plain, delta, rle, delta_rle, runs, delta_runs) = varint_sizes(values, signed);
     let has_rle = n / runs >= 2;
     let has_delta_rle = n / delta_runs >= 2;
-    let lens = [n, n, 2 * runs, 2 * delta_runs];
-    let mut sizes =
-        [plain, delta, if has_rle { rle } else { usize::MAX }, if has_delta_rle { delta_rle } else { usize::MAX }];
-    if fast_pfor {
-        let kinds = [Kind::Plain, Kind::Delta, Kind::Rle, Kind::DeltaRle];
-        for k in 0..4 {
-            if sizes[k] == usize::MAX {
-                continue;
-            }
-            sizes[k] = if lens[k] < FAST_PFOR_BLOCK {
-                short_fast_pfor_size(lens[k], sizes[k])
-            } else {
-                with_scratch(|buf| {
-                    materialize(kinds[k], values, signed, buf);
-                    fastpfor::encoded_size(buf)
-                })
-            };
-        }
-    }
-    // Since we want to force that all const streams use RLE encoding we use this current workaround
-    let is_const_stream = has_rle && runs == 1;
-    let index = if is_const_stream {
-        2
-    } else {
-        let min = *sizes.iter().min().expect("non-empty");
-        sizes.iter().position(|&s| s == min).expect("min exists")
+    let pick = |sizes: [usize; 4], fast_pfor: bool| {
+        // Since we want to force that all const streams use RLE encoding we use this current workaround
+        let index = if has_rle && runs == 1 {
+            2
+        } else {
+            let min = *sizes.iter().min().expect("non-empty");
+            sizes.iter().position(|&s| s == min).expect("min exists")
+        };
+        let kind = [Kind::Plain, Kind::Delta, Kind::Rle, Kind::DeltaRle][index];
+        Choice { kind, runs: runs as u32, delta_runs: delta_runs as u32, size: sizes[index], fast_pfor }
     };
-    let kind = [Kind::Plain, Kind::Delta, Kind::Rle, Kind::DeltaRle][index];
-    Some(Choice { kind, runs: runs as u32, delta_runs: delta_runs as u32, size: sizes[index] })
+    let sizes =
+        [plain, delta, if has_rle { rle } else { usize::MAX }, if has_delta_rle { delta_rle } else { usize::MAX }];
+    let varint = pick(sizes, false);
+    // Candidates shorter than a block (RLE ones have up to `2 * n` values) are variable bytes after a header word, so
+    // FastPFOR can't win.
+    if !fast_pfor || (n > 0 && n < FAST_PFOR_BLOCK / 2) {
+        return varint;
+    }
+    let lens = [n, n, 2 * runs, 2 * delta_runs];
+    let kinds = [Kind::Plain, Kind::Delta, Kind::Rle, Kind::DeltaRle];
+    let mut fast_pfor_sizes = sizes;
+    for k in 0..4 {
+        if sizes[k] == usize::MAX {
+            continue;
+        }
+        fast_pfor_sizes[k] = if lens[k] < FAST_PFOR_BLOCK {
+            short_fast_pfor_size(lens[k], sizes[k])
+        } else {
+            with_scratch(|buf| {
+                materialize(kinds[k], values, signed, buf);
+                fastpfor::encoded_size(buf)
+            })
+        };
+    }
+    let packed = pick(fast_pfor_sizes, true);
+    if varint.size < packed.size { varint } else { packed }
 }
 
 /// [`varint_size`] without branches or table lookups (vectorizes).
@@ -257,53 +263,10 @@ fn varint_sizes(values: &[i32], signed: bool) -> (usize, usize, usize, usize, us
     (plain, delta, rle, delta_rle, runs, delta_runs)
 }
 
-/// [`varint_sizes`] in one pass, giving up (`None`) once every candidate's partial size reaches `budget`.
-fn varint_sizes_bounded(
-    values: &[i32],
-    signed: bool,
-    budget: usize,
-) -> Option<(usize, usize, usize, usize, usize, usize)> {
-    let n = values.len();
-    let (mut plain, mut delta, mut rle, mut delta_rle) = (0usize, 0usize, 0usize, 0usize);
-    let mut runs = 1usize;
-    let mut delta_runs = 1usize;
-    let mut previous_value = 0i32;
-    let mut previous_delta = 0i32;
-    let mut run = 0u32;
-    let mut delta_run = 0u32;
-    for (i, &value) in values.iter().enumerate() {
-        let d = value.wrapping_sub(previous_value);
-        plain += varint_size(transform(value, signed));
-        delta += varint_size(zigzag(d));
-        if i != 0 && value != previous_value {
-            runs += 1;
-            rle += varint_size(run) + varint_size(transform(previous_value, signed));
-            run = 0;
-        }
-        run += 1;
-        if i != 0 && d != previous_delta {
-            delta_runs += 1;
-            delta_rle += varint_size(delta_run) + varint_size(zigzag(previous_delta));
-            delta_run = 0;
-        }
-        delta_run += 1;
-        previous_value = value;
-        previous_delta = d;
-        if i & 31 == 31 && plain.min(delta).min(rle).min(delta_rle) >= budget {
-            return None;
-        }
-    }
-    if n > 0 {
-        rle += varint_size(run) + varint_size(transform(previous_value, signed));
-        delta_rle += varint_size(delta_run) + varint_size(zigzag(previous_delta));
-    }
-    Some((plain, delta, rle, delta_rle, runs, delta_runs))
-}
-
 /// Appends the chosen encoding of `values`.
-fn write_choice(out: &mut Vec<u8>, choice: &Choice, values: &[i32], fast_pfor: bool, signed: bool) {
+fn write_choice(out: &mut Vec<u8>, choice: &Choice, values: &[i32], signed: bool) {
     let start = out.len();
-    if fast_pfor {
+    if choice.fast_pfor {
         with_scratch(|buf| {
             materialize(choice.kind, values, signed, buf);
             fastpfor::encode_into(buf, out);
@@ -347,7 +310,7 @@ impl Choice {
 pub fn encode_int(values: &[i32], fast_pfor: bool, signed: bool) -> IntegerEncodingResult {
     let choice = choose(values, fast_pfor, signed);
     let mut encoded_values = Vec::with_capacity(choice.size);
-    write_choice(&mut encoded_values, &choice, values, fast_pfor, signed);
+    write_choice(&mut encoded_values, &choice, values, signed);
     let (logical_level_technique1, logical_level_technique2) = choice.techniques();
     let (num_runs, physical_level_encoded_values_length) = choice.lengths(values.len());
     IntegerEncodingResult {
@@ -356,17 +319,8 @@ pub fn encode_int(values: &[i32], fast_pfor: bool, signed: bool) -> IntegerEncod
         encoded_values,
         num_runs,
         physical_level_encoded_values_length,
+        physical_level_technique: physical(choice.fast_pfor),
     }
-}
-
-/// Size of `encode_int(values, fast_pfor, signed).encoded_values` (without encoding anything).
-pub fn encoded_int_size(values: &[i32], fast_pfor: bool, signed: bool) -> usize {
-    choose(values, fast_pfor, signed).size
-}
-
-/// [`encoded_int_size`] if it is below `budget`, otherwise `None` (often without looking at all values).
-pub fn encoded_int_size_below(values: &[i32], fast_pfor: bool, signed: bool, budget: usize) -> Option<usize> {
-    choose_below(values, fast_pfor, signed, budget).map(|c| c.size).filter(|&size| size < budget)
 }
 
 /// `IntegerEncoder.encodeLong` with `IntegerEncodingOption.AUTO` (always varint: FastPFOR only supports 32 bits),
@@ -421,8 +375,9 @@ fn encode_long_into(
         sizes.iter().position(|&s| s == min).expect("min exists")
     };
     let kind = [Kind::Plain, Kind::Delta, Kind::Rle, Kind::DeltaRle][index];
-    let choice = Choice { kind, runs: runs as u32, delta_runs: delta_runs as u32, size: sizes[index] };
-    write_header(out, &choice, PhysicalLevelTechnique::Varint, stream_type, logical_stream_type, n);
+    let choice =
+        Choice { kind, runs: runs as u32, delta_runs: delta_runs as u32, size: sizes[index], fast_pfor: false };
+    write_header(out, &choice, stream_type, logical_stream_type, n);
     let start = out.len();
     match kind {
         Kind::Plain => values.iter().for_each(|&v| put_varlong(out, t(v))),
@@ -470,7 +425,6 @@ fn physical(fast_pfor: bool) -> PhysicalLevelTechnique {
 fn write_header(
     out: &mut Vec<u8>,
     choice: &Choice,
-    physical_level_technique: PhysicalLevelTechnique,
     stream_type: PhysicalStreamType,
     logical_stream_type: Option<LogicalStreamType>,
     num_values: usize,
@@ -482,7 +436,7 @@ fn write_header(
         logical_stream_type,
         technique1,
         technique2,
-        physical_level_technique,
+        physical(choice.fast_pfor),
         physical_length,
         choice.size as u32,
     );
@@ -502,9 +456,9 @@ pub fn encode_int_stream(
     logical_stream_type: Option<LogicalStreamType>,
 ) {
     let choice = choose(values, fast_pfor, signed);
-    write_header(out, &choice, physical(fast_pfor), stream_type, logical_stream_type, values.len());
+    write_header(out, &choice, stream_type, logical_stream_type, values.len());
     out.reserve(choice.size);
-    write_choice(out, &choice, values, fast_pfor, signed);
+    write_choice(out, &choice, values, signed);
 }
 
 /// `IntegerEncoder.encodeLongStream`.
@@ -529,7 +483,7 @@ fn morton_deltas(values: &[i32], buf: &mut Vec<u32>) {
 }
 
 /// Size of the `encodedValues` of `IntegerEncoder.encodeMortonCodes` (delta, not zigzag, encoded morton codes).
-pub fn encoded_morton_codes_size(values: &[i32], fast_pfor: bool) -> usize {
+fn encoded_morton_codes_size(values: &[i32], fast_pfor: bool) -> usize {
     if fast_pfor && values.len() >= FAST_PFOR_BLOCK {
         return with_scratch(|buf| {
             morton_deltas(values, buf);
@@ -598,7 +552,6 @@ mod tests {
         assert_eq!(LogicalLevelTechnique::Rle, r.logical_level_technique2);
         // runs [1, 99], values zigzag [0, 1]
         assert_eq!(vec![1, 99, 0, 2], r.encoded_values);
-        assert_eq!(encoded_int_size(&values, false, false), r.encoded_values.len());
     }
 
     #[test]
@@ -674,12 +627,6 @@ mod tests {
                     let mut actual = Vec::new();
                     encode_int_stream(&mut actual, &ints, fast_pfor, signed, PhysicalStreamType::Length, None);
                     assert_eq!(expected, actual, "{} values, fast_pfor {fast_pfor} signed {signed}", ints.len());
-                    let size = reference::encoded_int_size(&ints, fast_pfor, signed);
-                    assert_eq!(size, encoded_int_size(&ints, fast_pfor, signed));
-                    for budget in [0, 1, size / 2, size.saturating_sub(1), size, size + 1, usize::MAX] {
-                        let expected = if size < budget { Some(size) } else { None };
-                        assert_eq!(expected, encoded_int_size_below(&ints, fast_pfor, signed, budget));
-                    }
                     assert_eq!(
                         reference::encode_int(&ints, fast_pfor, signed).encoded_values,
                         encode_int(&ints, fast_pfor, signed).encoded_values

@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use indexmap::IndexMap;
 
 use super::encoding::put_varint;
-use super::geometry_encoder::{encode_geometry_column, encode_pretessellated_geometry_column};
+use super::geometry_encoder::encode_geometry_column;
 use super::metadata::{Column, ColumnType, FeatureTable, ScalarType, TileSetMetadata};
 use super::property_encoder::{encode_property_columns, encode_scalar_property_column};
 use super::{MapboxVectorTile, MltFeature};
@@ -156,12 +156,16 @@ pub fn create_tileset_metadata<F: MltFeature>(
         let mut has_id = false;
         let mut has_long_id = false;
         let mut has_null_id = false;
-        let mut sorted: Vec<(&str, &Value)> = Vec::new();
+        // the number of features that have each property
+        let mut usage: HashMap<String, usize, crate::value::TagsHasher> = HashMap::default();
         for (feature_index, feature) in layer.features.iter().enumerate() {
-            sorted.clear();
-            sorted.extend(feature.properties());
-            sorted.sort_by(|a, b| java_string_cmp(a.0, b.0));
-            for &(name, value) in &sorted {
+            for (name, value) in feature.properties() {
+                match usage.get_mut(name) {
+                    Some(count) => *count += 1,
+                    None => {
+                        usage.insert(name.to_string(), 1);
+                    }
+                }
                 resolve_column_type(
                     name,
                     value,
@@ -177,11 +181,21 @@ pub fn create_tileset_metadata<F: MltFeature>(
                 match feature.id() {
                     Some(id) => {
                         has_id = true;
-                        if (!has_long_id && id > i32::MAX as i64) || id < i32::MIN as i64 {
+                        // as an unsigned 64-bit number
+                        if id as u64 > u64::from(u32::MAX) {
                             has_long_id = true;
                         }
                     }
                     None => has_null_id = true,
+                }
+            }
+        }
+
+        // A column that every feature has a value for needs no present stream (elided values would be missing)
+        if policy != TypeMismatchPolicy::Elide {
+            for (name, column) in &mut column_schemas {
+                if usage.get(name).copied().unwrap_or(0) == layer.features.len() {
+                    column.nullable = false;
                 }
             }
         }
@@ -211,7 +225,13 @@ pub fn create_tileset_metadata<F: MltFeature>(
         }
         // The `geometry` column is mandatory and has to be the first column after `ID`
         table.columns.push(Column { name: String::new(), nullable: false, column_type: ColumnType::Geometry });
-        table.columns.extend(column_schemas.into_values());
+        // scalar columns, then complex ones, each by name
+        let mut columns: Vec<Column> = column_schemas.into_values().collect();
+        columns.sort_by(|a, b| {
+            let complex = |c: &Column| matches!(c.column_type, ColumnType::Struct(_));
+            complex(a).cmp(&complex(b)).then_with(|| java_string_cmp(&a.name, &b.name))
+        });
+        table.columns.extend(columns);
         tileset.feature_tables.push(table);
     }
     Ok(tileset)
@@ -299,8 +319,23 @@ fn resolve_complex_column_mapping(children: &mut [Column]) -> String {
         for child in children.iter_mut() {
             child.name = child.name[prefix.len()..].to_string();
         }
+        children.sort_by(|a, b| java_string_cmp(&a.name, &b.name));
     }
     prefix
+}
+
+/// JTS `Geometry.isEmpty`.
+fn is_empty(geometry: &geo_types::Geometry<f64>) -> bool {
+    use geo_types::Geometry;
+    match geometry {
+        Geometry::LineString(line) => line.0.is_empty(),
+        Geometry::Polygon(polygon) => polygon.exterior().0.is_empty(),
+        Geometry::MultiPoint(points) => points.0.is_empty(),
+        Geometry::MultiLineString(lines) => lines.0.iter().all(|l| l.0.is_empty()),
+        Geometry::MultiPolygon(polygons) => polygons.0.iter().all(|p| p.exterior().0.is_empty()),
+        Geometry::GeometryCollection(geometries) => geometries.0.iter().all(is_empty),
+        _ => false,
+    }
 }
 
 /// A feature with a regenerated ID (its position).
@@ -330,7 +365,6 @@ impl<F: MltFeature> MltFeature for RegeneratedId<'_, F> {
 struct BodyConfig<'a> {
     config: &'a ConversionConfig,
     layer_metadata: &'a FeatureTable,
-    layer_name: &'a str,
     optimizations: Option<&'a FeatureTableOptimizations>,
     coerce: bool,
 }
@@ -344,13 +378,9 @@ fn encode_layer_body<F: MltFeature>(
 ) -> anyhow::Result<()> {
     let config = c.config;
     let fast_pfor = config.use_fast_pfor;
-    if config.include_ids {
-        let id_metadata = c
-            .layer_metadata
-            .columns
-            .iter()
-            .find(|c| c.is_id())
-            .ok_or_else(|| anyhow::anyhow!("No ID column in layer {}", c.layer_name))?;
+    if config.include_ids
+        && let Some(id_metadata) = c.layer_metadata.columns.iter().find(|c| c.is_id())
+    {
         let ColumnType::Id { long } = id_metadata.column_type else { unreachable!("is_id") };
         // Write ID as a 32- or 64-bit scalar; the decoding assumes unsigned (no zigzag)
         let id_column =
@@ -382,7 +412,8 @@ pub fn convert_mvt<F: MltFeature>(
     let mut tile = Vec::new();
     for layer in &mvt.layers {
         let layer_metadata = *meta_map.get(layer.name.as_str()).ok_or_else(|| anyhow::anyhow!("Missing Metadata"))?;
-        if layer.features.is_empty() {
+        let mut sorted: Vec<&F> = layer.features.iter().filter(|f| !is_empty(f.geometry())).collect();
+        if sorted.is_empty() {
             continue;
         }
         let optimizations = config.optimizations.get(&layer.name);
@@ -391,7 +422,6 @@ pub fn convert_mvt<F: MltFeature>(
         // sortFeaturesAndEncodeGeometryColumn
         let is_column_sortable = config.include_ids && optimizations.is_some_and(|o| o.allow_sorting);
         let allow_id_regeneration = optimizations.is_some_and(|o| o.allow_id_regeneration);
-        let mut sorted: Vec<&F> = layer.features.iter().collect();
         if is_column_sortable && !allow_id_regeneration {
             sorted.sort_by_key(|f| (f.id().is_some(), f.id().unwrap_or(0)));
         }
@@ -399,13 +429,16 @@ pub fn convert_mvt<F: MltFeature>(
             anyhow::bail!("Sorting geometries with regenerated ids is not supported");
         }
         let geometries: Vec<&geo_types::Geometry<f64>> = sorted.iter().map(|f| f.geometry()).collect();
-        let geometry_column = if config.pre_tessellate_polygons {
-            encode_pretessellated_geometry_column(&geometries, fast_pfor, create_polygon_outline)?
-        } else {
-            encode_geometry_column(&geometries, fast_pfor, config.use_morton_encoding)?
-        };
+        // Morton vertex dictionary encoding is not supported with pre-tessellation
+        let geometry_column = encode_geometry_column(
+            &geometries,
+            fast_pfor,
+            config.use_morton_encoding && !config.pre_tessellate_polygons,
+            config.pre_tessellate_polygons,
+            create_polygon_outline,
+        )?;
         let mut body = Vec::new();
-        let body_config = BodyConfig { config, layer_metadata, layer_name: &layer.name, optimizations, coerce };
+        let body_config = BodyConfig { config, layer_metadata, optimizations, coerce };
         if config.include_ids && allow_id_regeneration {
             let regenerated: Vec<RegeneratedId<F>> =
                 sorted.iter().enumerate().map(|(i, &feature)| RegeneratedId { id: i as i64, feature }).collect();

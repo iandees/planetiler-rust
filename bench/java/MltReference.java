@@ -1,7 +1,3 @@
-import com.onthegomap.planetiler.VectorTile;
-import com.onthegomap.planetiler.archive.Tile;
-import com.onthegomap.planetiler.mbtiles.Mbtiles;
-import com.onthegomap.planetiler.util.Gzip;
 import java.io.BufferedOutputStream;
 import java.io.DataOutputStream;
 import java.io.FileOutputStream;
@@ -15,25 +11,28 @@ import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import org.maplibre.mlt.converter.ColumnMapping;
+import org.maplibre.mlt.converter.ColumnMappingConfig;
 import org.maplibre.mlt.converter.ConversionConfig;
 import org.maplibre.mlt.converter.FeatureTableOptimizations;
 import org.maplibre.mlt.converter.MltConverter;
-import org.maplibre.mlt.converter.mvt.ColumnMapping;
-import org.maplibre.mlt.converter.mvt.ColumnMappingConfig;
-import org.maplibre.mlt.converter.mvt.MapboxVectorTile;
+import org.maplibre.mlt.data.Feature;
 import org.maplibre.mlt.data.Layer;
+import org.maplibre.mlt.data.MVTFeature;
+import org.maplibre.mlt.data.MapboxVectorTile;
 import org.maplibre.mlt.decoder.MltDecoder;
 
 /**
- * Re-encodes every (gzipped MVT) tile of an mbtiles file to MLT exactly like Java Planetiler's TileArchiveWriter
- * (copy of its MLT branch and findStringColumns), so the Rust MLT encoder can be compared byte-for-byte on the same
- * input.
+ * Encodes tiles with the Java MLT encoder, configured like Java Planetiler's JavaMltTileEncoder, so the Rust MLT
+ * encoder can be compared byte-for-byte on the same input. The input is written by
+ * {@code mlt_reference dump <in.mbtiles> <out.dump>}, so only the MLT library is needed
+ * ({@code org.maplibre:mlt:0.0.13} and its dependencies).
  *
- * <p>Usage: {@code java -cp planetiler.jar MltReference.java encode <in.mbtiles> <out.bin> [fsst] [fastpfor]
- * [tessellate] [outline] [reorder] [shareddict] [excludeids]}. Output: for each tile, big-endian ints z, x, y, length
- * followed by the MLT bytes.
+ * <p>Usage: {@code java -cp "<jars>/*" MltReference.java encode <in.dump> <out.bin> [fsst] [fastpfor] [tessellate]
+ * [outline] [reorder] [shareddict] [excludeids]}. Output: for each tile, big-endian ints z, x, y, length followed by
+ * the MLT bytes.
  *
- * <p>{@code java -cp planetiler.jar MltReference.java decode <tiles.bin>} decodes MLT tiles written in the same format
+ * <p>{@code java -cp "<jars>/*" MltReference.java decode <tiles.bin>} decodes MLT tiles written in the same format
  * with the Java MLT decoder and prints one line per feature (for comparing decoded content).
  */
 public class MltReference {
@@ -45,7 +44,7 @@ public class MltReference {
       decode(Path.of(args[1]));
       return;
     }
-    Set<String> opts = Set.of(args).stream().skip(0).collect(Collectors.toSet());
+    Set<String> opts = Set.of(args).stream().collect(Collectors.toSet());
     boolean fsst = opts.contains("fsst");
     boolean fastpfor = opts.contains("fastpfor");
     boolean tessellate = opts.contains("tessellate");
@@ -54,34 +53,56 @@ public class MltReference {
     boolean sharedDict = opts.contains("shareddict");
     boolean includeIds = !opts.contains("excludeids");
     try (
-      var db = Mbtiles.newReadOnlyDatabase(Path.of(args[1]));
       var out = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(args[2])))
     ) {
-      List<Tile> tiles = new ArrayList<>();
-      try (var it = db.getAllTiles()) {
-        while (it.hasNext()) {
-          tiles.add(it.next());
-        }
-      }
-      tiles.sort(null);
-      long start = System.nanoTime();
-      for (var tile : tiles) {
-        var features = VectorTile.decode(Gzip.gunzip(tile.bytes()));
-        Map<String, List<VectorTile.Feature>> byLayer = new LinkedHashMap<>();
-        for (var f : features) {
-          byLayer.computeIfAbsent(f.layer(), k -> new ArrayList<>()).add(f);
-        }
-        var vt = new VectorTile();
-        byLayer.forEach(vt::addLayerFeatures);
-        byte[] mlt = encode(vt, includeIds, fsst, fastpfor, tessellate, outline, reorder, sharedDict);
-        out.writeInt(tile.coord().z());
-        out.writeInt(tile.coord().x());
-        out.writeInt(tile.coord().y());
+      var in = new java.io.DataInputStream(
+        new java.io.BufferedInputStream(new java.io.FileInputStream(args[1])));
+      int count = 0;
+      while (in.available() > 0) {
+        int z = in.readInt(), x = in.readInt(), y = in.readInt();
+        byte[] mlt = encode(readTile(in), includeIds, fsst, fastpfor, tessellate, outline, reorder, sharedDict);
+        out.writeInt(z);
+        out.writeInt(x);
+        out.writeInt(y);
         out.writeInt(mlt.length);
         out.write(mlt);
+        count++;
       }
-      System.err.println("encoded " + tiles.size() + " tiles in " + (System.nanoTime() - start) / 1e6 + "ms");
+      System.err.println("encoded " + count + " tiles");
     }
+  }
+
+  private static String readString(java.io.DataInputStream in) throws Exception {
+    return new String(in.readNBytes(in.readInt()), java.nio.charset.StandardCharsets.UTF_8);
+  }
+
+  private static MapboxVectorTile readTile(java.io.DataInputStream in) throws Exception {
+    var reader = new org.locationtech.jts.io.WKTReader();
+    List<Layer> layers = new ArrayList<>();
+    for (int remaining = in.readInt(); remaining > 0; remaining--) {
+      String name = readString(in);
+      List<Feature> features = new ArrayList<>();
+      for (int n = in.readInt(); n > 0; n--) {
+        long id = in.readLong();
+        var geometry = reader.read(readString(in));
+        Map<String, Object> properties = new LinkedHashMap<>();
+        for (int p = in.readInt(); p > 0; p--) {
+          String key = readString(in);
+          String kind = readString(in);
+          String text = readString(in);
+          properties.put(key, switch (kind) {
+            case "i" -> (Object) Long.parseLong(text);
+            case "b" -> (Object) Boolean.parseBoolean(text);
+            case "f" -> (Object) Float.parseFloat(text);
+            case "d" -> (Object) Double.parseDouble(text);
+            default -> text;
+          });
+        }
+        features.add(MVTFeature.builder().index(features.size()).id(id).geometry(geometry).properties(properties).build());
+      }
+      layers.add(new Layer(name, features, 4096));
+    }
+    return new MapboxVectorTile(layers);
   }
 
   static void decode(Path path) throws Exception {
@@ -90,28 +111,28 @@ public class MltReference {
         int z = in.readInt(), x = in.readInt(), y = in.readInt(), len = in.readInt();
         byte[] bytes = in.readNBytes(len);
         var tile = MltDecoder.decodeMlTile(bytes);
-        for (var layer : tile.layers()) {
+        for (var layer : tile.getLayerStream().toList()) {
           for (var f : layer.features()) {
             var props = new java.util.TreeMap<String, Object>();
-            f.properties().forEach((k, v) -> {
+            f.getProperties().forEach(p -> {
+              var v = p.getValue(f.getIndex());
               if (v != null) {
-                props.put(k, v);
+                props.put(p.getName(), v);
               }
             });
             StringBuilder sb = new StringBuilder();
             props.forEach((k, v) -> sb.append(k).append('=').append(v).append('(').append(v.getClass().getSimpleName())
               .append(") "));
-            System.out.println(z + "/" + x + "/" + y + "\t" + layer.name() + "\t" + (f.hasId() ? f.id() : "-") + "\t" +
-              f.geometry().toText() + "\t" + sb.toString().trim());
+            System.out.println(z + "/" + x + "/" + y + "\t" + layer.name() + "\t" + (f.idOrNull() != null ? f.getId() : "-") + "\t" +
+              f.getGeometry().toText() + "\t" + sb.toString().trim());
           }
         }
       }
     }
   }
 
-  static byte[] encode(VectorTile tile, boolean includeIds, boolean fsst, boolean fastpfor, boolean tessellate,
+  static byte[] encode(MapboxVectorTile mltInput, boolean includeIds, boolean fsst, boolean fastpfor, boolean tessellate,
     boolean outline, boolean reorder, boolean sharedDict) throws Exception {
-    MapboxVectorTile mltInput = tile.toMltInput();
     Set<String> stringColumns = new HashSet<>();
     Map<String, Set<String>> stringColumnsByLayer = new HashMap<>();
     if (sharedDict) {
@@ -119,13 +140,12 @@ public class MltReference {
     }
     ColumnMappingConfig columnMappings = stringColumns.isEmpty() ? EMPTY_COLUMN_MAPPING :
       ColumnMappingConfig.of(MATCH_ALL, List.of(new ColumnMapping(stringColumns, true)));
-    var tilesetMetadata = MltConverter.createTilesetMetadata(mltInput, columnMappings, includeIds, true, false);
     var conversionConfig = ConversionConfig.builder()
       .includeIds(includeIds)
       .useFastPFOR(fastpfor)
       .useFSST(fsst)
-      .mismatchPolicy(ConversionConfig.TypeMismatchPolicy.COERCE)
-      .optimizations(mltInput.layers().stream().collect(Collectors.toMap(
+      .typeMismatchPolicy(ConversionConfig.TypeMismatchPolicy.COERCE)
+      .optimizations(mltInput.getLayerStream().collect(Collectors.toMap(
         Layer::name,
         layer -> {
           Set<String> layerStringColumns = stringColumnsByLayer.get(layer.name());
@@ -135,10 +155,11 @@ public class MltReference {
         }
       )))
       .preTessellatePolygons(tessellate)
-      .outlineFeatureTableNames(outline ? List.of("ALL") : null)
+      .outlineFeatureTableNames(outline ? List.of("ALL") : List.of())
       .useMortonEncoding(true)
       .build();
-    return MltConverter.convertMvt(mltInput, tilesetMetadata, conversionConfig, null);
+    var tilesetMetadata = MltConverter.createTilesetMetadata(mltInput, conversionConfig, columnMappings, includeIds);
+    return MltConverter.encode(mltInput, tilesetMetadata, conversionConfig, null);
   }
 
   private static void findStringColumns(MapboxVectorTile mltInput, Set<String> stringColumns,
@@ -147,10 +168,10 @@ public class MltReference {
     Set<String> notStringColumns = new HashSet<>();
     int numRepeats = 0;
     boolean haveEnoughRepeatedValues = false;
-    for (var layer : mltInput.layers()) {
+    for (var layer : mltInput.getLayers()) {
       for (var feature : layer.features()) {
-        for (var entry : feature.properties().entrySet()) {
-          if (entry.getValue() instanceof String value) {
+        for (var property : feature.getProperties()) {
+          if (property.getValue(feature.getIndex()) instanceof String value) {
             if (!haveEnoughRepeatedValues) {
               int count = valueCounts.merge(value, 1, Integer::sum);
               if (count > 1) {
@@ -160,10 +181,10 @@ public class MltReference {
                 }
               }
             }
-            stringColumns.add(entry.getKey());
-            stringColumnsByLayer.computeIfAbsent(layer.name(), name -> new HashSet<>()).add(entry.getKey());
+            stringColumns.add(property.getName());
+            stringColumnsByLayer.computeIfAbsent(layer.name(), name -> new HashSet<>()).add(property.getName());
           } else {
-            notStringColumns.add(entry.getKey());
+            notStringColumns.add(property.getName());
           }
         }
       }

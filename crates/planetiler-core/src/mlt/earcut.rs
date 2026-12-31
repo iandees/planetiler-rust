@@ -1,5 +1,5 @@
 //! Port of [earcut4j](https://github.com/maplibre/earcut4j) 3.0.0 (ISC license), the polygon triangulation used by
-//! MLT 0.0.10 for pre-tessellated polygons. Nodes live in an arena and link to each other by index; the algorithm is
+//! MLT for pre-tessellated polygons. Nodes live in an arena and link to each other by index; the algorithm is
 //! otherwise a line-by-line port so the triangles match Java exactly.
 
 const NIL: usize = usize::MAX;

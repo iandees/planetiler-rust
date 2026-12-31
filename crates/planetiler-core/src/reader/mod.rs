@@ -1,3 +1,4 @@
+mod dbf_charset;
 pub mod geo_package_reader;
 pub mod geojson;
 pub mod json_conversion;
