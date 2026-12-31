@@ -212,6 +212,7 @@ stops with an estimate if it thinks they're too small (`--force` overrides this)
 | `custom --schema=<file>`, `<file>.yml`, `shortbread` | Build a map from a YAML schema |
 | `verify <schema>.yml [--watch]` | Check a schema against its examples |
 | `example-toilets`, `example-bikeroutes`, `example-qa`, `overture`, ... | Example profiles |
+| `check <archive>` | Look for problems like invalid polygons, exits with `1` if it finds any (`--examples=5`) |
 | `compare <a> <b>` | Compare two archives feature by feature (`--ignore-ids=true`, `--strict=false` to ignore metadata) |
 | `stats --input=<archive>` | Tile and layer size statistics (MVT archives) |
 | `verify-mbtiles <file>` | Check an MBTiles file's metadata and tiles |
