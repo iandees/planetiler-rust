@@ -920,7 +920,7 @@ p.run()?;
   `test_utils::validate_geometry` uses JTS `isSimple` semantics like Java's `TestUtils`; custommap reads OSM tags via
   `WithTags::tags` (OSM features have empty `base().tags`); `extract_from_zip` handles relative tmp dirs.
 - CLI (`crates/planetiler/src/main.rs`): `planetiler [task] [args]`, tasks as in `Main.java` (`openmaptiles` default,
-  writing PMTiles unless an output is set; `custom`, `shortbread`, `*.yml` first arg, `example-*`, `overture`, `osm-qa`,
+  writing PMTiles unless an output is set; `custom`, `shortbread`/`shortbread-1.1`, `*.yml` first arg, `example-*`, `overture`, `osm-qa`,
   `verify`/`verify-schema`, `verify-mbtiles`, `verify-monaco`, `stats`, `compare`, `version`). Logging via `tracing-subscriber`, messages
   written verbatim so progress-log ANSI colors render.
 - Examples: `planetiler_examples::<module>::{main(args), run(..)}` for `toilets_overlay`, `toilets_overlay_low_level_api`,
@@ -1024,6 +1024,8 @@ check: ~0.9M features/s/thread in release).
   `ShortbreadMain`/`Shortbread`/`ShortbreadOptions`/`Experiment` map to `shortbread_main`/`shortbread`/`options`/
   `experiment`, and `layers/` and `util/` keep their file names. `docs/extensions.md` and `shortbread.spec.yml` are
   copied from upstream; tests read the former, so update both together when syncing.
+- As in upstream's `PlanetilerCli`, `shortbread`/`generate-shortbread` and `shortbread-1.1`/`generate-shortbread-1.1`
+  run the native profile; the YAML schema that `shortbread` used to run is `custom --schema=shortbread.yml`.
 - `shortbread_main::configure` reads the options before creating the runner, to know whether to add the Natural Earth
   source. The profile reads them again from `config.arguments`, which also registers them for `--help` and the
   unknown-option check.

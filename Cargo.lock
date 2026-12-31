@@ -2141,6 +2141,7 @@ dependencies = [
  "planetiler-custommap",
  "planetiler-examples",
  "planetiler-openmaptiles",
+ "planetiler-shortbread",
  "tracing",
  "tracing-subscriber",
 ]

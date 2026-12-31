@@ -54,10 +54,18 @@ fn custom(args: &[String]) -> anyhow::Result<ExitCode> {
     ok(planetiler_custommap::configured_map_main::main(args))
 }
 
+/// The native Shortbread profile. The YAML version of the schema is still there as `custom --schema=shortbread.yml`.
 fn shortbread(args: &[String]) -> anyhow::Result<ExitCode> {
-    let mut with_schema = vec!["--schema=shortbread.yml".to_string()];
-    with_schema.extend(args.iter().cloned());
-    custom(&with_schema)
+    ok(planetiler_shortbread::shortbread_main::main(args))
+}
+
+fn shortbread_1_1(args: &[String]) -> anyhow::Result<ExitCode> {
+    shortbread(&shortbread_1_1_args(args))
+}
+
+/// The version goes first, so that a `--shortbread_version` option of the user wins.
+fn shortbread_1_1_args(args: &[String]) -> Vec<String> {
+    std::iter::once("--shortbread_version=1.1".to_string()).chain(args.iter().cloned()).collect()
 }
 
 fn verify_schema(args: &[String]) -> anyhow::Result<ExitCode> {
@@ -163,6 +171,8 @@ const ENTRY_POINTS: &[(&str, EntryPoint)] = &[
     ("custom", custom),
     ("generate-shortbread", shortbread),
     ("shortbread", shortbread),
+    ("generate-shortbread-1.1", shortbread_1_1),
+    ("shortbread-1.1", shortbread_1_1),
     ("verify", verify_schema),
     ("verify-custom", verify_schema),
     ("verify-schema", verify_schema),
@@ -195,6 +205,8 @@ const PROFILES: &[&str] = &[
     "custom",
     "generate-shortbread",
     "shortbread",
+    "generate-shortbread-1.1",
+    "shortbread-1.1",
     "example-bikeroutes",
     "example-toilets",
     "example-overture",
@@ -212,7 +224,8 @@ Usage: planetiler [profile or command] [options]
 
 Profiles:
   openmaptiles   OpenMapTiles schema (default)
-  shortbread     Shortbread schema
+  shortbread     Shortbread 1.0 schema
+  shortbread-1.1 Shortbread 1.1 schema
   <schema.yml>   your own schema in YAML
 
 Common options:
@@ -373,6 +386,13 @@ mod tests {
         let output = |a: &[&str]| openmaptiles_arguments(&args(a)).unwrap().get_arg("output|mbtiles");
         assert_eq!(Some(Path::new("data").join("output.pmtiles").display().to_string()), output(&[]));
         assert_eq!(Some("x.mbtiles".to_string()), output(&["--mbtiles=x.mbtiles"]));
+    }
+
+    #[test]
+    fn shortbread_1_1_keeps_a_version_set_by_the_user() {
+        let version = |a: &[&str]| Arguments::from_args(&shortbread_1_1_args(&args(a))).get_arg("shortbread_version");
+        assert_eq!(Some("1.1".to_string()), version(&[]));
+        assert_eq!(Some("1.0".to_string()), version(&["--shortbread_version=1.0"]));
     }
 
     fn run(a: &[&str]) -> (EntryPoint, Vec<String>) {
