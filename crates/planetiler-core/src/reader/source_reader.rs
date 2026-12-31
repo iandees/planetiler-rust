@@ -156,7 +156,7 @@ impl SourceProgress {
         let percent = |fraction: Option<f64>| fraction.map_or("-".to_string(), format::percent);
         let mut result = String::new();
         if let Some((done, total)) = download {
-            let fraction = (total > 0).then(|| done as f64 / total as f64);
+            let fraction = (total > 0).then_some(done as f64 / total as f64);
             result.push_str(&format!(
                 " download: [ {}B {} {}B/s ]",
                 format::storage(done, true),
