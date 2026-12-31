@@ -138,6 +138,7 @@ impl FastPfor {
         }
         self.byte_container = byte_container;
         let mut bitmap = 0u32;
+        #[allow(clippy::needless_range_loop)] // the index is used beyond the lookup
         for k in 2..=32 {
             if self.data_pointers[k] != 0 {
                 bitmap |= 1 << (k - 1);

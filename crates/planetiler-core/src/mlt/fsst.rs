@@ -607,6 +607,7 @@ impl SymbolTableBuilder {
             let start = buffers.s_index_by_first2[a] as usize;
             if start > 0 {
                 let end = buffers.s_index_by_first2[a + 1] as usize;
+                #[allow(clippy::needless_range_loop)] // the index is used beyond the lookup
                 for code in start..end {
                     if buffers.symbols[code].matches(text, offset, 2) {
                         return code;
