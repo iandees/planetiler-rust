@@ -77,6 +77,23 @@ pub struct InputFeature {
     /// Source feature tags; scalar values are converted to strings (like Java's `Map<String, String>`).
     #[serde(default, deserialize_with = "string_tags")]
     pub tags: IndexMap<String, String>,
+    /// OSM relations that the feature is a member of.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub relations: Vec<InputRelation>,
+}
+
+/// Description of an OSM relation that an input feature is a member of.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct InputRelation {
+    /// The relation ID, defaults to its position in the list starting at 1.
+    #[serde(default)]
+    pub id: Option<i64>,
+    /// The input feature's role in the relation.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub role: String,
+    /// The relation's tags.
+    #[serde(default, deserialize_with = "string_tags")]
+    pub tags: IndexMap<String, String>,
 }
 
 /// Description of an expected vector tile feature that the schema should produce.

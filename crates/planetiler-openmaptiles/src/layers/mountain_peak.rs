@@ -23,7 +23,7 @@ use planetiler_core::stats::stats::StatsRef;
 use planetiler_core::util::parse;
 use planetiler_core::util::translations::Translations;
 use planetiler_core::vector_tile;
-use tracing::{error, warn};
+use tracing::{debug, error};
 
 use crate::generated::open_map_tiles_schema::mountain_peak::*;
 use crate::generated::tables::{
@@ -92,7 +92,7 @@ impl MountainPeak {
         match self.united_states.get() {
             None => {
                 if !self.logged_no_us.swap(true, Ordering::Relaxed) {
-                    warn!("No US polygon for inferring mountain_peak customary_ft tag");
+                    debug!("No US polygon for inferring mountain_peak customary_ft tag");
                 }
                 false
             }

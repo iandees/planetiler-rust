@@ -45,10 +45,23 @@ fn must_always_evaluate(expression: &Expression) -> bool {
     match expression {
         Expression::Or(children) => children.iter().any(must_always_evaluate),
         Expression::And(children) => children.iter().all(must_always_evaluate),
-        Expression::Not(child) => !must_always_evaluate(child),
+        Expression::Not(child) => !depends_only_on_tags(child) || !must_always_evaluate(child),
         Expression::MatchAny(any) => any.must_always_evaluate(),
         Expression::MatchField(_) => false,
         other => !other.is_false(),
+    }
+}
+
+/// True if the result depends on nothing but the input element's tags, so an element without any of the tags the
+/// expression tests always gets the same result (Java `Expression.DependsOnlyOnTags`). Unlike Java, a `MatchAny` with
+/// no field (the key is a script) doesn't count since the script can read anything.
+fn depends_only_on_tags(expression: &Expression) -> bool {
+    match expression {
+        Expression::Not(child) => depends_only_on_tags(child),
+        Expression::Or(children) | Expression::And(children) => children.iter().all(depends_only_on_tags),
+        Expression::MatchAny(any) => any.field.is_some(),
+        Expression::Constant(_) | Expression::MatchField(_) => true,
+        _ => false,
     }
 }
 
@@ -856,6 +869,28 @@ mod tests {
         same(&["a", "c"], index.get_matches(&fwt(&[("abc", "123")])));
         let bad = fwt(&[("def", "123")]);
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| index.get_matches(&bad).len())).is_err());
+    }
+
+    #[test]
+    fn test_negated_custom_expression() {
+        let match_abc = custom(|input, _| input.has_tag("abc"));
+        let index = of(vec![
+            ("a", not(match_abc.clone())),
+            ("b", or([match_field("def"), not(match_abc.clone())])),
+            ("c", and([or([match_field("def"), match_abc.clone()]), not(match_abc)])),
+        ])
+        .index();
+        same(&["a", "b"], index.get_matches(&fwt(&[])));
+        same(&["a", "b", "c"], index.get_matches(&fwt(&[("def", "1")])));
+        same(&[], index.get_matches(&fwt(&[("abc", "1")])));
+    }
+
+    #[test]
+    fn test_negated_match_type() {
+        let index = of(vec![("a", not(match_type("point")))]).index();
+        same(&[], index.get_matches(&fwt(&[])));
+        let line = TestFeature { geometry_type: GeometryType::Line, ..Default::default() };
+        same(&["a"], index.get_matches(&line));
     }
 
     #[test]

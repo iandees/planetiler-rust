@@ -143,6 +143,9 @@ bench_simplify() {
 
 bench_simple_readers() {
   # Rust only; Java's water_polygons / natural_earth stage times from the end-to-end logs are the proxy.
+  # These two files are no longer OpenMapTiles sources, put them in $SOURCES by hand:
+  # https://osmdata.openstreetmap.de/download/water-polygons-split-3857.zip
+  # https://naciscdn.org/naturalearth/packages/natural_earth_vector.sqlite.zip
   local t
   for ((t = 1; t <= TRIALS; t++)); do
     run_trial simple_readers rust "$t" "$SCRATCH" "$RBIN/benchmark_simple_readers" \

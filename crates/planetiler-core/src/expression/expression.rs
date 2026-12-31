@@ -553,6 +553,27 @@ impl Expression {
         }
     }
 
+    /// Returns a copy of this expression where every nested expression matching `unknown` is replaced with
+    /// [`Expression::TRUE`] or [`Expression::FALSE`], whichever lets this expression match.
+    ///
+    /// The result matches every input that this expression matches for some value of the unknown parts, for example to
+    /// filter inputs before all the information this expression needs is available.
+    pub fn ignore(&self, unknown: &dyn Fn(&Expression) -> bool) -> Expression {
+        self.ignore_under(unknown, true)
+    }
+
+    fn ignore_under(&self, unknown: &dyn Fn(&Expression) -> bool, positive: bool) -> Expression {
+        if unknown(self) {
+            return const_bool(positive);
+        }
+        match self {
+            Expression::Not(child) => not(child.ignore_under(unknown, !positive)),
+            Expression::Or(children) => or(children.iter().map(|c| c.ignore_under(unknown, positive))),
+            Expression::And(children) => and(children.iter().map(|c| c.ignore_under(unknown, positive))),
+            other => other.clone(),
+        }
+    }
+
     /// Calls `f` for every expression within the current one (including itself).
     pub fn visit(&self, f: &mut dyn FnMut(&Expression)) {
         f(self);
@@ -809,6 +830,27 @@ impl ExpressionInput for PartialInput {}
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn test_ignore() {
+        use super::*;
+        let unknown = match_any("unknown", ["x"]);
+        let input = and([
+            match_any("a", ["b"]),
+            unknown.clone(),
+            not(unknown.clone()),
+            or([unknown.clone(), not(not(unknown.clone()))]),
+        ]);
+        assert_eq!(
+            and([
+                match_any("a", ["b"]),
+                Expression::TRUE,
+                not(Expression::FALSE),
+                or([Expression::TRUE, not(not(Expression::TRUE))]),
+            ]),
+            input.ignore(&|e| *e == unknown)
+        );
+    }
+
     use super::*;
     use crate::tags;
 

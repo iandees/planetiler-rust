@@ -2239,6 +2239,7 @@ dependencies = [
  "geo",
  "geo-types",
  "indexmap",
+ "parking_lot",
  "planetiler-core",
  "regex",
  "serde",

@@ -600,8 +600,8 @@ reader.close();                            // drops node locations / relation in
   locations in parallel (upstream #1763: every node map takes parallel writes, so the separate parse-thread /
   single-writer pipeline that sequential maps needed is gone).
   Profile panics in `preprocess_*`/`process_feature`/`finish` are caught and logged like Java exceptions.
-- Relation info (`HashMap<i64, Arc<dyn OsmRelationInfo>>`, last info per relation wins like Java), way->relation and
-  relation->parent memberships (sorted `Vec<(i64, i64)>`, role id in the top 16 bits) and the roaring set of
+- Relation info (`HashMap<i64, Box<[Arc<dyn OsmRelationInfo>]>>`, every info a relation returns is kept (upstream #1773)), way->relation,
+  node->relation and relation->parent memberships (sorted `Vec<(i64, i64)>`, role id in the top 16 bits) and the roaring set of
   multipolygon way ids are built under a lock in pass 1 and frozen on first pass-2 read (`SealOnRead`).
 - Pass 2 features are `OsmSourceFeature` (one type, `OsmFeatureKind::{Node, Way, FullWay, SplitWay{unique_id},
   Multipolygon}`): owns the decoded element (tags are served from the element, `base().tags` is empty), geometry is
@@ -814,15 +814,21 @@ per-source closures, and builds one `MultiExpression<RowDispatch>` index over al
 handles are dropped) plus a `bool` index for `cares_about_wikidata_translation` (evaluated on a borrowed
 tags+geometry-type view instead of building a `SimpleFeature`). `ExtraLayers` -> `addons::create`.
 
-**Main.** `OpenMapTilesMain.run` -> `open_map_tiles_main::setup(&Arguments) -> OpenMapTilesSetup` (default languages,
-`wikidata_names.json` path, the four `SourceSpec`s with default paths/URLs, `mbtiles` output) and `create_profile(..)`;
-`configure(&Arguments) -> Planetiler` applies it to the runner (profile built lazily with `set_profile_provider` from
-`p.translations()`), `run`/`main` run it. Sources: `lake_centerlines` (shapefile, EPSG:3857,
-`data/sources/lake_centerline.shp.zip`, `https://dev.maptiler.download/geodata/omt/lake_centerline.shp.zip`),
-`water_polygons` (shapefile, `data/sources/water-polygons-split-3857.zip`,
-`https://osmdata.openstreetmap.de/download/water-polygons-split-3857.zip`), `natural_earth` (sqlite,
-`data/sources/natural_earth_vector.sqlite.zip`, `https://dev.maptiler.download/geodata/omt/natural_earth_vector.sqlite.zip`),
-`osm` (`data/sources/<area>.osm.pbf`, `geofabrik:<area>` or `aws:latest` for `planet`; `--area` defaults to `monaco`).
+**Main.** `OpenMapTilesMain.run` -> `open_map_tiles_main::run`/`main`; `configure(&Arguments) -> Planetiler` sets up
+the runner without running it (profile built lazily with `set_profile_provider` from `p.translations()`), and
+`create_profile(..)` builds the profile. Sources, read together before OSM: `lake_centerlines`
+(`data/sources/lake_centerline.parquet`) and `water_polygons` (`data/sources/water_polygons.parquet`), GeoParquet from
+`https://planetiler.onthegomap.com/` read with range requests; `natural_earth` (one shapefile zip per
+`NATURAL_EARTH_TABLES` entry from `naciscdn.org` in `data/sources/natural_earth/`, lowercase attribute names, empty
+strings as null); `osm` (`add_osm_source_for_area`, `--area` defaults to `monaco`). Monaco output is the same as with
+the older shapefile and SQLite sources except for feature IDs. The task itself defaults to `data/output.mbtiles`; the
+CLI changes that to `data/output.pmtiles` (upstream #1721). Unlike upstream, `--mbtiles` still works as a deprecated
+name for `--output`.
+
+Upstream changes through OpenMapTiles #360 that don't apply: YAML thread safety (#354, `serde_yaml` has no shared
+parser), deprecated Java API removal (#360) and CI changes (#353). `boundary` checks the final bounds through
+`finish`'s `feature_collector::Factory` to decide the level of the unclosed-polygon message, since the profile's own
+config has no inferred bounds.
 
 **Utilities.** `OmtLanguageUtils.getNames(tags, translations)` -> `omt_language_utils::get_names(&Tags,
 Option<&Translations>) -> Tags`; `Utils.coalesce` is `Option::or`; `elevationTags` -> `utils::elevation_tags[_str]`;
@@ -836,7 +842,8 @@ of that port with the same API (`TODO(port)`: replace with `pub(crate) use plane
 **Tests.** `AbstractLayerTest` -> `test_support` (`LayerTest`, `assert_features`, `assert_covers_zoom_range`,
 feature constructors, `to_map`/`assert_submap` copies of the core test helpers, `SharedWikidataTranslations` so tests
 can add wikidata translations after building `Translations`). Per-layer tests live in each layer file.
-`tests/open_map_tiles_test.rs` ports `OpenMapTilesTest` (Monaco end-to-end, all counts match Java).
+`tests/open_map_tiles_test.rs` ports `OpenMapTilesTest` (Monaco end-to-end, all counts match Java), with the
+upstream Parquet and Natural Earth shapefile test resources.
 
 ### Archive checker notes (`check`, upstream #1776)
 
@@ -897,8 +904,8 @@ p.run()?;
   with an empty layer (like Java) when all of a layer's features are removed by `unscale/removePointsOutsideBuffer`;
   `test_utils::validate_geometry` uses JTS `isSimple` semantics like Java's `TestUtils`; custommap reads OSM tags via
   `WithTags::tags` (OSM features have empty `base().tags`); `extract_from_zip` handles relative tmp dirs.
-- CLI (`crates/planetiler/src/main.rs`): `planetiler [task] [args]`, tasks as in `Main.java` (`openmaptiles` default
-  with the maptiler URL overrides, `custom`, `shortbread`, `*.yml` first arg, `example-*`, `overture`, `osm-qa`,
+- CLI (`crates/planetiler/src/main.rs`): `planetiler [task] [args]`, tasks as in `Main.java` (`openmaptiles` default,
+  writing PMTiles unless an output is set; `custom`, `shortbread`, `*.yml` first arg, `example-*`, `overture`, `osm-qa`,
   `verify`/`verify-schema`, `verify-mbtiles`, `verify-monaco`, `stats`, `compare`). Logging via `tracing-subscriber` (`RUST_LOG`), messages
   written verbatim so progress-log ANSI colors render.
 - Examples: `planetiler_examples::<module>::{main(args), run(..)}` for `toilets_overlay`, `toilets_overlay_low_level_api`,
@@ -929,7 +936,8 @@ came from equivalent Python scripts; current Switzerland numbers are in `docs/sw
   0 landcover, 10 transportation; Monaco still identical.
 - Fixes made while comparing: JTS snap rounding in `reduce_precision`, Java multimap order for relation
   memberships (`route_N_*` attributes), Java `HashMap` iteration order for OMT housenumber grouping, custommap OSM
-  tags, empty layers after point-buffer filtering (see above).
+  tags, empty layers after point-buffer filtering (see above). (Upstream #1770 later changed the multimap to return values
+  in stored order, so an element's relations are now simply ordered by relation ID in both.)
 
 ### custommap notes (`crates/planetiler-custommap`)
 
@@ -943,7 +951,8 @@ ConfiguredMap { root, profile: Arc<ConfiguredProfile>, sources: Vec<ConfiguredSo
 **Contexts.** `contexts::build_root_context(&Arguments, schema.args()) -> Result<Root, ParseException>` iterates
 argument definitions until they settle like Java. `Root` is a cheap `Arc` handle (argument values, `PlanetilerConfig`,
 prebuilt CEL bindings for `args`/`args.<name>`). The nested Java context records are one `Copy` struct
-`ScriptContext<'a>` tagged with a `ContextKind` (`Root < ProcessFeature < FeaturePostMatch < FeatureAttribute`):
+`ScriptContext<'a>` tagged with a `ContextKind`
+(`Root < ProcessRelation < ProcessFeature < FeaturePostMatch < FeatureAttribute`):
 `root.create_process_feature_context(&feature, &tvp)`, `.create_post_match_context(&match_keys)`,
 `.create_attr_zoom_context(&value)`, `root.as_context()`. The input is a `FeatureRef` (a `&dyn SourceFeature`, or
 `SplitTest(&Way)` for `split_osm_way_at_intersections` so no tags are cloned). `ScriptContext` implements
@@ -963,7 +972,8 @@ throwing.
 **CEL (`expression::stdlib`).** Uses the `cel` 0.15 crate: one shared `Env` (stdlib + strings extension + planetiler
 functions `coalesce` (0..32 args), `nullif`, `replaceRegex`, map `has(key, values...)`/`get`/`getOrDefault`/
 `getOrKeep`, `min`/`max` of lists, geometry `area(unit)`/`length(unit)`/`point_along_line`/`innermost_point`/
-`partial_line` and fields `lat lon min_lat max_lat min_lon max_lon bbox centroid centroid_if_convex validated_polygon
+`partial_line`, list `first`/`last`, plus the crate's lists extension (`distinct`, `reverse`, `flatten`, `slice`,
+`lists.range`; `sort`/`sortBy` are replaced by our own, which accept mixed integers and decimals like Java) and fields `lat lon min_lat max_lat min_lon max_lon bbox centroid centroid_if_convex validated_polygon
 point_on_surface line_midpoint innermost_point`). Scripts are parsed once into an AST and evaluated with
 `cel::Value::resolve_val` against a `VariableResolver` over the `ScriptContext`; `feature.tags` is a lazy map `Val`
 over the feature's tags (applies `tag_mappings`, `null` for missing keys, no per-feature map building). Static
@@ -973,6 +983,15 @@ surface at runtime); `has(m.f)` is rewritten to an internal function so maps wit
 is true (cel-java: false); `replaceRegex` uses `regex` crate syntax (no look-around/backrefs); geometry values
 can't be returned as results (they become `null`). Geometry functions reach the borrowed source feature by indexing
 the geometry value with an internal `"\0name\0args"` key since overloads can't downcast non-`'static` values.
+
+**Relations (upstream #1770).** `in_relation::{InRelation, MatchedRelation}` and `relation_tag_usage` port the Java
+classes. `ContextKind::ProcessRelation` is Java's `ProcessRelation` context; `ScriptEnvironment::without_relations()`
+is `description(root, false)`. Filters and tag usage are collected on `Root` while expressions parse and then moved to
+the profile, since the filters' scripts refer back to the `Root`. `RelationTagUsage` walks the AST from a macro-free
+parser like Java. As with `feature.tags`, a script error makes only that value `null` (Java drops the feature), e.g.
+reading `r.tags.<key>` for a tag a relation doesn't have; `relation.tags.<key>` is `null` when missing. Unlike Java,
+the `MultiExpression` index also always evaluates a negated match on a script key. Custommap has no README here; see
+upstream's for the `__in_relation__` docs.
 
 **Profile.** `ConfiguredProfile::new(schema, root) -> Result<_, ParseException>` implements `Profile`
 (`process_feature` uses a `MultiExpression` index over all features, `split_osm_way_at_intersections`, metadata);

@@ -335,7 +335,7 @@ impl NaturalEarthProcessor for Place {
                 "omt_place_ne",
                 &format!(
                     "Error getting geometry for natural earth feature {table} {:?}",
-                    feature.get_tag("ogc_fid").map(Value::to_string)
+                    feature.get_tag("ne_id").map(Value::to_string)
                 ),
             );
         }
