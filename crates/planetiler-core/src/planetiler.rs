@@ -382,6 +382,9 @@ pub struct Planetiler {
     output: Option<TileArchiveConfig>,
     overwrite: bool,
     ran: bool,
+    /// True if the arguments ask to download, rather than downloading by default.
+    explicit_download: bool,
+    offline: bool,
     /// Printed at the end of a run.
     acknowledgments: Option<String>,
     /// True once every source has been read.
@@ -412,19 +415,26 @@ impl Planetiler {
         log_util::configure_verbosity(&arguments);
         let only_download_sources = arguments.get_boolean("only_download", "download source data then exit", false);
         let only_run_tests = arguments.file_opt("tests", "run test cases in a yaml then quit");
-        let download_mode = DownloadMode::parse(&arguments.get_string(
+        let explicit_download = only_download_sources || arguments.contains("download");
+        let requested_download_mode = DownloadMode::parse(&arguments.get_string(
             "download",
-            "download missing sources: false, cached (same as true), streaming or full",
-            "false",
+            "download missing sources: cached (same as true), streaming, full or false to stay offline",
+            "cached",
         ))?;
+        let offline = arguments.get_boolean("offline", "never download anything, same as --download=false", false);
+        let download_mode = if offline { DownloadMode::None } else { requested_download_mode };
         let download_sources = only_download_sources || download_mode.enabled();
         let refresh_sources = arguments.get_boolean(
             "refresh_sources",
             "download new version of source files if they have changed",
             false,
+        ) && !offline;
+        // only download tile weights when asked to download
+        let fetch_osm_tile_stats = arguments.get_boolean(
+            "download_osm_tile_weights",
+            "download OSM tile weights file",
+            download_sources && explicit_download,
         );
-        let fetch_osm_tile_stats =
-            arguments.get_boolean("download_osm_tile_weights", "download OSM tile weights file", download_sources);
         let node_db_path = arguments.file("temp_nodes", "temp node db location", tmp_dir.join("node.db"));
         let multipolygon_path =
             arguments.file("temp_multipolygons", "temp multipolygon db location", tmp_dir.join("multipolygon.db"));
@@ -469,6 +479,8 @@ impl Planetiler {
             output: None,
             overwrite: false,
             ran: false,
+            explicit_download,
+            offline,
             acknowledgments: None,
             sources_read: false,
             default_languages: DEFAULT_LANGUAGES.iter().map(|s| s.to_string()).collect(),
@@ -561,11 +573,7 @@ impl Planetiler {
         let can_fill_path = default_url_fills_path || !self.arguments.contains(&path_key);
         let path = self.get_path(name, "OSM input file", default_path, default_url.filter(|_| can_fill_path));
         if !can_fill_path && !self.arguments.contains(&format!("{name}_url")) && !path.exists() {
-            bail!(
-                "{} does not exist. Set --area or --{}-url (with --download) to download it",
-                path.display(),
-                name.replace('_', "-")
-            );
+            bail!("{} does not exist. Set --area or --{}-url to download it", path.display(), name.replace('_', "-"));
         }
         let input_file = OsmInputFile::new(&path, self.config.osm_lazy_reads);
         self.osm_input_file = Some(input_file.clone());
@@ -1046,8 +1054,16 @@ impl Planetiler {
             "Overture STAC catalog to find files in",
             crate::util::overture_stac::DEFAULT_CATALOG_URL,
         );
-        let mode = self.download_mode_for(name);
         let type_dir = download_dir.join(format!("theme={theme}")).join(format!("type={type_}"));
+        // Files on disk without the list of files from an earlier lookup are a mirror made with another tool, so read
+        // them as they are unless asked to download.
+        let mirrored = !type_dir.join("stac-lookup.json").exists()
+            && type_dir.is_dir()
+            && file_utils::walk_path_with_pattern(&type_dir, "*.parquet").is_ok_and(|files| !files.is_empty());
+        let asked_to_download =
+            self.explicit_download || refresh || self.arguments.contains(&format!("download_{name}"));
+        let requested_mode = self.download_mode_for(name);
+        let mode = if mirrored && !asked_to_download { DownloadMode::None } else { requested_mode };
         let local_path = {
             let type_dir = type_dir.clone();
             move |url: &str| type_dir.join(url.rsplit('/').next().unwrap_or(url))
@@ -1148,11 +1164,12 @@ impl Planetiler {
     }
 
     fn refresh_source(&self, name: &str) -> bool {
-        self.arguments.get_boolean(
+        let refresh = self.arguments.get_boolean(
             &format!("refresh_{name}"),
             &format!("Download new version of {name} if changed"),
             self.refresh_sources,
-        )
+        );
+        refresh && !self.offline
     }
 
     fn download_mode_for(&mut self, name: &str) -> DownloadMode {
@@ -1161,6 +1178,9 @@ impl Planetiler {
             &format!("how to download {name}: false, cached (same as true), streaming or full"),
             self.download_mode.name(),
         );
+        if self.offline {
+            return DownloadMode::None;
+        }
         // only_download is for running offline later, which needs whole files
         if self.only_download_sources {
             return DownloadMode::Full;
@@ -2232,10 +2252,18 @@ impl Planetiler {
                 lines.push(format!("{id}: and {} more files", problems.len() - 3));
             }
         }
+        let hint = |them: &str| {
+            let flag = if self.offline { "--offline" } else { "--download=false" };
+            if self.download_mode.enabled() {
+                String::new()
+            } else {
+                format!("\nRun without {flag} to download {them}.")
+            }
+        };
         if files == 1 {
-            bail!("{}. Run with --download to fetch it", lines[0]);
+            bail!("{}{}", lines[0], hint("it"));
         }
-        bail!("{files} source files are missing:\n  {}\nRun with --download to fetch them", lines.join("\n  "));
+        bail!("{files} source files are missing:\n  {}{}", lines.join("\n  "), hint("them"));
     }
 }
 

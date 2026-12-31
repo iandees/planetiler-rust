@@ -802,7 +802,7 @@ fn test_partially_downloaded_inputs() {
     mark_as_partial_download(&resource("monaco-latest.osm.pbf"), &osm);
     let tmpdir = format!("--tmpdir={}", temp.path().join("data").display());
 
-    // parquet sources read the ranges a cached run fetched without --download
+    // parquet sources read the ranges a cached run fetched, without asking to download
     let mut planetiler = Planetiler::create(Arguments::from_args(std::slice::from_ref(&tmpdir))).unwrap();
     planetiler
         .set_profile(FnProfile(|_source, features| {
@@ -815,7 +815,7 @@ fn test_partially_downloaded_inputs() {
     planetiler.run().unwrap();
 
     // other sources can only be read complete
-    let mut planetiler = Planetiler::create(Arguments::from_args(&[tmpdir])).unwrap();
+    let mut planetiler = Planetiler::create(Arguments::from_args(&[tmpdir, "--download=false".to_string()])).unwrap();
     planetiler
         .set_profile(planetiler_core::profile::NullProfile)
         .add_osm_source_with_url("osm", &osm, Some("http://host/monaco.osm.pbf"))
@@ -823,7 +823,9 @@ fn test_partially_downloaded_inputs() {
         .set_output(temp.path().join("osm.mbtiles"))
         .unwrap();
     let error = planetiler.run().unwrap_err();
-    assert!(error.to_string().contains("only partially downloaded"), "{error:#}");
+    let message = error.to_string();
+    assert!(message.contains("only partially downloaded"), "{error:#}");
+    assert!(message.contains("Run without --download=false"), "{error:#}");
 }
 
 #[test]

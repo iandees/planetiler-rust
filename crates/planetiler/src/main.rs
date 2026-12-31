@@ -198,7 +198,7 @@ const PROFILES: &[&str] = &[
 /// What `planetiler --help` prints.
 const OVERVIEW: &str = "\
 Build a map of Monaco:
-  planetiler --area=monaco --download --output=monaco.pmtiles
+  planetiler --area=monaco --output=monaco.pmtiles
 
 Usage: planetiler [profile or command] [options]
 
@@ -213,6 +213,7 @@ Common options:
       --bounds=<w,s,e,n|planet> only build tiles inside these bounds
   -o, --output=<file>           .pmtiles or .mbtiles
   -f, --force                   overwrite the output
+      --offline                 don't download anything
   -v, --verbose                 log details of each stage, and the causes of errors
   -q, --quiet                   only log warnings, errors and where the output went
 
